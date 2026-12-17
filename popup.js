@@ -22,6 +22,7 @@ const connectionBody = document.getElementById("connectionBody");
 const toggleConnection = document.getElementById("toggleConnection");
 // Placeholder: replace with the real purchase page before release.
 const BUY_URL = "https://buy.polar.sh/polar_cl_G5WwkWQMRf5HWQEvvRTe30yn4V5dMCl2ulh912q64hs";
+const DOWNLOAD_URL = "https://shellbridge.dpax.fr/#download";
 let isEnabled = false;
 
 buyLink.href = BUY_URL;
@@ -56,12 +57,12 @@ function buildInstallPrompt(selected) {
     "",
     "Context about ShellBridge:",
     "- It is a single native binary that runs as a background service for my user account.",
-    `- Install it by downloading ${info.installer} from the ShellBridge download page and running it.`,
+    `- Install it by downloading ${info.installer} from ${DOWNLOAD_URL} and running it.`,
     "- It listens only on `http://127.0.0.1:43110`.",
     `- On first startup it saves its auth token to \`${info.tokenPath}\`.`,
     "",
     "Please guide me through:",
-    `1. Downloading and running ${info.installer}.`,
+    `1. Downloading ${info.installer} from ${DOWNLOAD_URL} and running it.`,
     "2. Checking that the service is running (`shellbridge status`).",
     "3. Finding the token file and pasting its contents into the ShellBridge popup, then testing the connection.",
     "4. Activating my license key in the popup if the status shows no license.",

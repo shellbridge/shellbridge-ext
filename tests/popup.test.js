@@ -53,16 +53,23 @@ function element(id) {
 }
 
 // A health reply the fake daemon will return; null means "daemon down".
-function boot({ health = null } = {}) {
+function boot({ health = null, sent = [] } = {}) {
   const ids = new Map(REQUIRED_IDS.map((id) => [id, element(id)]));
   const sandbox = {
     console,
+    URL,
     document: {
       getElementById: (id) => ids.get(id) ?? element(id),
     },
     chrome: {
       storage: { local: { get: async () => ({ enabled: false, daemonUrl: 'http://127.0.0.1:43110', token: 't', platform: 'windows' }), set: async () => {} } },
-      tabs: { query: async () => [{ id: 1, url: 'https://chatgpt.com/' }], sendMessage: async () => ({ ok: true }) },
+      tabs: {
+        query: async () => [{ id: 1, url: 'https://chatgpt.com/' }],
+        sendMessage: async (tabId, message) => {
+          sent.push(message);
+          return { ok: true };
+        },
+      },
       runtime: {
         sendMessage: async (message) => {
           if (message.type === 'TEST_HEALTH') {
@@ -251,6 +258,20 @@ test('the header switch reflects and updates the ShellBridge ON/OFF label', asyn
   await toggle.listeners.change();
   assert.equal(ids.get('toggleLabel').textContent, 'ShellBridge ON');
   assert.equal(ids.get('status').textContent, 'ShellBridge enabled');
+});
+
+test('the install prompt points to the download page on every platform', async () => {
+  for (const platform of ['windows', 'linux', 'macos']) {
+    const sent = [];
+    const ids = boot({ health: null, sent });
+    await settle();
+    ids.get('platform').value = platform;
+    await ids.get('sendInstallPrompt').click();
+    assert.equal(sent.length, 1, `${platform}: one prompt must be sent`);
+    assert.equal(sent[0].type, 'SEND_PROMPT');
+    assert.match(sent[0].prompt, /from https:\/\/shellbridge\.dpax\.fr\/#download and running it\./, `${platform}: download URL missing`);
+    assert.doesNotMatch(sent[0].prompt, /download page/, `${platform}: prompt must name the URL, not a page`);
+  }
 });
 
 test('a successful activation clears the key and collapses the form', async () => {
