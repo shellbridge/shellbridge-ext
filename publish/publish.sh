@@ -99,6 +99,18 @@ stage() {
   done
 }
 
+# The Chrome Web Store rejects a manifest "key". The key only pins the extension ID for sideloaded builds,
+# so it is removed from the staged Chrome package. Args: stagedir
+strip_manifest_key_for_chrome() {
+  node - "$1/manifest.json" <<'JS'
+const fs = require('fs');
+const file = process.argv[2];
+const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+delete m.key;
+fs.writeFileSync(file, JSON.stringify(m, null, 2) + '\n');
+JS
+}
+
 # Adds the keys Firefox requires to a staged manifest. Args: stagedir
 adapt_manifest_for_firefox() {
   node - "$1/manifest.json" "$firefox_id" <<'JS'
@@ -208,6 +220,7 @@ if [ "$build_chrome" -eq 1 ]; then
   dir="$out/shellbridge-chrome-$version"
   echo "chrome  stage $dir"
   stage "$dir"
+  strip_manifest_key_for_chrome "$dir"
   check_stage "$dir" "chrome"
   zip_stage "$dir" "$out/shellbridge-chrome-$version.zip"
   [ "$keep" -eq 1 ] || rm -rf "$dir"
