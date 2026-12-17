@@ -1,0 +1,288 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <style>
+      :root {
+        --blue: #1a73e8;
+        --blue-dark: #1765cc;
+        --grey: #5f6368;
+        --line: #dadce0;
+        --ink: #202124;
+        --surface: #fff;
+        --surface-alt: #f8f9fa;
+        --ok: #137333;
+        --bad: #c5221f;
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 372px;
+        margin: 0;
+        padding: 0 14px 14px;
+        font: 13px/1.45 Arial, sans-serif;
+        color: var(--ink);
+        background: var(--surface);
+      }
+      img, svg { vertical-align: middle; }
+
+      header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 0 12px;
+      }
+      header .brand img { display: block; width: 32px; height: 32px; }
+      header h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+      header .sub { margin: 1px 0 0; font-size: 12px; color: var(--grey); }
+
+      .power {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 0 auto;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--grey);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .switch { position: relative; display: inline-block; width: 36px; height: 20px; flex-shrink: 0; }
+      .switch input {
+        position: absolute;
+        width: 0;
+        height: 0;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        opacity: 0;
+      }
+      .slider {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: var(--grey);
+        transition: background .15s;
+      }
+      .slider::before {
+        content: "";
+        position: absolute;
+        left: 2px;
+        top: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform .15s;
+      }
+      .switch input:checked + .slider { background: var(--blue); }
+      .switch input:checked + .slider::before { transform: translateX(16px); }
+      .switch input:focus-visible + .slider { box-shadow: 0 0 0 3px rgba(26, 115, 232, .3); }
+
+      .card {
+        margin-top: 10px;
+        padding: 12px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--surface);
+      }
+      .card-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        text-transform: uppercase;
+        color: var(--grey);
+      }
+      .collapse-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        margin: -4px -6px -4px 0;
+        padding: 4px;
+        border-radius: 5px;
+        background: none;
+        color: var(--grey);
+      }
+      .collapse-btn:hover { background: #e8eaed; color: var(--ink); }
+      .collapse-btn svg { width: 10px; height: 10px; transition: transform .15s; }
+      .collapse-btn[aria-expanded="false"] svg { transform: rotate(-90deg); }
+      label { display: block; margin-top: 10px; font-weight: 600; }
+      label:first-of-type { margin-top: 0; }
+      input, select {
+        width: 100%;
+        margin-top: 5px;
+        padding: 8px 9px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        font: inherit;
+        color: inherit;
+        background: var(--surface);
+        transition: border-color .15s, box-shadow .15s;
+      }
+      input:hover, select:hover { border-color: #bdc1c6; }
+      input:focus, select:focus {
+        outline: none;
+        border-color: var(--blue);
+        box-shadow: 0 0 0 3px rgba(26, 115, 232, .18);
+      }
+
+      .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+      .row input { margin-top: 0; flex: 1; }
+      .row select { flex: 1; width: auto; margin-top: 0; }
+      #connectionRow { flex-wrap: wrap; }
+
+      button {
+        cursor: pointer;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 8px 12px;
+        font: inherit;
+        font-weight: 600;
+        white-space: nowrap;
+        transition: background .15s, border-color .15s, box-shadow .15s;
+      }
+      button:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 3px rgba(26, 115, 232, .3);
+      }
+      .primary { background: var(--blue); color: #fff; }
+      .primary:hover { background: var(--blue-dark); }
+      .secondary {
+        background: var(--surface);
+        border-color: var(--line);
+        color: var(--blue);
+      }
+      .secondary:hover { background: #f1f5fd; border-color: #c3d4f5; }
+      .muted-btn { background: #e8eaed; color: var(--ink); }
+      .muted-btn:hover { background: #dfe1e5; }
+
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 0;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: #e8eaed;
+        color: var(--grey);
+      }
+      .badge::before {
+        content: "";
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+      .badge.valid { background: #e6f4ea; color: var(--ok); }
+      .badge.invalid { background: #fce8e6; color: var(--bad); }
+
+      #licenseState { margin: 0 0 10px; color: var(--grey); }
+
+      #buyLink {
+        display: inline-block;
+        margin-top: 10px;
+        color: var(--blue);
+        font-weight: 600;
+        text-decoration: none;
+      }
+      #buyLink:hover { text-decoration: underline; }
+
+      [hidden] { display: none !important; }
+
+      footer {
+        margin-top: 12px;
+        font-size: 11px;
+        text-align: center;
+        color: var(--grey);
+      }
+      #status {
+        margin-top: 10px;
+        min-height: 18px;
+        color: var(--grey);
+        text-align: center;
+        overflow-wrap: anywhere;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="brand"><img src="icons/48.png" width="32" height="32" alt=""></span>
+      <div>
+        <h1>ShellBridge</h1>
+        <p class="sub">Your chat, on your machine</p>
+      </div>
+      <label class="power" for="toggle">
+        <span id="toggleLabel">ShellBridge OFF</span>
+        <span class="switch">
+          <input id="toggle" type="checkbox" role="switch">
+          <span class="slider"></span>
+        </span>
+      </label>
+    </header>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Connection</span>
+        <button id="toggleConnection" class="collapse-btn" type="button" aria-expanded="true" aria-controls="connectionBody" title="Show or hide connection settings">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div id="connectionBody">
+        <label for="daemonUrl">Daemon URL
+          <input id="daemonUrl" value="http://127.0.0.1:43110">
+        </label>
+        <label for="token">Shared secret token
+          <input id="token" type="password" autocomplete="off">
+        </label>
+        <div class="row" id="connectionRow">
+          <button id="save" class="primary" type="button">Save Settings</button>
+          <button id="test" class="muted-btn" type="button">Test Connection</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card install-box" id="installBox">
+      <div class="card-title">Install &amp; start daemon</div>
+      <label for="platform">Platform</label>
+      <div class="row">
+        <select id="platform">
+          <option value="windows">Windows (PowerShell)</option>
+          <option value="linux">Linux</option>
+          <option value="macos">macOS</option>
+        </select>
+        <button id="sendInstallPrompt" class="primary" type="button">Send Install Prompt</button>
+      </div>
+    </section>
+
+    <section class="card" id="licenseBox">
+      <div class="card-title">
+        <span>License</span>
+        <button id="toggleLicense" class="collapse-btn" type="button" aria-expanded="true" aria-controls="licenseBody" title="Show or hide license details">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div id="licenseBody">
+        <div class="badge" id="licenseState">Checking...</div>
+        <div id="licenseForm" hidden>
+          <label for="licenseKey">License key</label>
+          <div class="row">
+            <input id="licenseKey" type="text" autocomplete="off" spellcheck="false" placeholder="Paste your key">
+            <button id="activateLicense" class="primary" type="button">Activate</button>
+            <button id="cancelKey" class="secondary" type="button" hidden>Cancel</button>
+          </div>
+          <a id="buyLink" href="#" target="_blank" rel="noopener">Buy license</a>
+        </div>
+        <button id="changeKey" class="secondary" type="button" hidden>Change key</button>
+      </div>
+    </section>
+
+    <div id="status"></div>
+    <footer>Commands run locally · Nothing leaves your machine unapproved</footer>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

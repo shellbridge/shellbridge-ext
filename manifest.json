@@ -1,0 +1,63 @@
+{
+  "manifest_version": 3,
+  "name": "ShellBridge",
+  "version": "0.2.1",
+  "description": "Bridge web chat models (Gemini, ChatGPT, Claude, DeepSeek, Copilot) to your local shell through the ShellBridge daemon.",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "permissions": ["activeTab", "scripting", "storage", "tabs"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://www.deepseek.com/*",
+    "https://copilot.com/*",
+    "https://copilot.cloud.microsoft/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/gemini.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/chatgpt.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://claude.ai/*"],
+      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/claude.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://chat.deepseek.com/*", "https://www.deepseek.com/*"],
+      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/deepseek.js", "content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://copilot.com/*", "https://copilot.cloud.microsoft/*"],
+      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/copilot.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

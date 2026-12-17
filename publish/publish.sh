@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Builds store-ready extension packages for Chrome and Firefox.
+#
+#   bash publish/publish.sh                 # both stores, version from manifest.json
+#   bash publish/publish.sh --chrome        # Chrome package only
+#   bash publish/publish.sh --firefox       # Firefox package only
+#   bash publish/publish.sh --version 0.3.0 # override the manifest version
+#   bash publish/publish.sh --keep          # keep the unpacked staging directories
+#
+# Output (publish/dist/, gitignored):
+#   shellbridge-chrome-<version>.zip   upload to the Chrome Web Store
+#   shellbridge-firefox-<version>.zip  upload to addons.mozilla.org
+#   With --keep, the unpacked staging directories stay for load-unpacked/about:debugging checks.
+#
+# The source tree is never modified: each build is assembled in a staging directory from the
+# files that actually ship, so tests and the publish script itself never end up in a package.
+#
+# Firefox notes:
+# - Firefox has no background service workers; the package replaces service_worker with
+#   background.scripts (an event page) and drops "type".
+# - The add-on ID is mandatory for MV3 signing and permanent once AMO signs it. Set it here or
+#   pass --firefox-id / SHELLBRIDGE_FIREFOX_ID. Format: name@domain.
+# - data_collection_permissions is mandatory for new AMO submissions since 2025-11-03.
+#
+# Requires: zip and node (WSL: bash publish/publish.sh). Nothing else.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+out="$root/publish/dist"
+
+firefox_id="${SHELLBRIDGE_FIREFOX_ID:-shellbridge@dpax.fr}"
+version=""
+build_chrome=0
+build_firefox=0
+keep=0
+
+die() { echo "publish: $*" >&2; exit 1; }
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --chrome) build_chrome=1 ;;
+    --firefox) build_firefox=1 ;;
+    --version) shift; [ $# -ge 1 ] || usage; version="$1" ;;
+    --firefox-id) shift; [ $# -ge 1 ] || usage; firefox_id="$1" ;;
+    --keep) keep=1 ;;
+    -h|--help) usage ;;
+    *) die "unknown option: $1 (try --help)" ;;
+  esac
+  shift
+done
+[ "$build_chrome" -eq 1 ] || [ "$build_firefox" -eq 1 ] || { build_chrome=1; build_firefox=1; }
+
+command -v zip >/dev/null 2>&1 || die "zip not found"
+command -v node >/dev/null 2>&1 || die "node not found"
+
+cd "$root"
+[ -f manifest.json ] || die "run from the extension tree (manifest.json not found)"
+
+if [ -z "$version" ]; then
+  version="$(node -p "require('./manifest.json').version")"
+fi
+[[ "$version" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || die "version '$version' must be 1-4 dot-separated numbers"
+[[ "$firefox_id" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "firefox id '$firefox_id' must look like name@domain"
+
+# Everything the extension loads at runtime. Keep this list in sync with manifest.json.
+files=(
+  manifest.json
+  background.js
+  content.js
+  popup.html
+  popup.js
+  icons/16.png
+  icons/32.png
+  icons/48.png
+  icons/128.png
+  adapters
+)
+
+for f in "${files[@]}"; do
+  [ -e "$f" ] || die "missing $f"
+done
+
+mkdir -p "$out"
+rm -rf "$out/shellbridge-chrome-$version" "$out/shellbridge-firefox-$version"
+rm -f "$out/shellbridge-chrome-$version.zip" "$out/shellbridge-firefox-$version.zip"
+
+stage() {
+  local dest="$1"
+  mkdir -p "$dest/icons"
+  for f in "${files[@]}"; do
+    case "$f" in
+      icons/*) cp "$f" "$dest/icons/" ;;
+      *) if [ -d "$f" ]; then cp -R "$f" "$dest/"; else cp "$f" "$dest/"; fi ;;
+    esac
+  done
+}
+
+# Adds the keys Firefox requires to a staged manifest. Args: stagedir
+adapt_manifest_for_firefox() {
+  node - "$1/manifest.json" "$firefox_id" <<'JS'
+const fs = require('fs');
+const [file, firefoxId] = process.argv.slice(2);
+const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+
+// Firefox has no service workers. An event page (background.scripts) replaces them, and the
+// scripts are classic, so "type" must go. The listeners in background.js are all registered at
+// top level, which is what an event page requires.
+if (!m.background || !m.background.service_worker) {
+  console.error('adapt_manifest_for_firefox: expected a background.service_worker');
+  process.exit(1);
+}
+m.background = { scripts: [m.background.service_worker] };
+
+m.browser_specific_settings = {
+  gecko: {
+    id: firefoxId,
+    strict_min_version: '140.0', // first release supporting data_collection_permissions
+    data_collection_permissions: { required: ['none'] },
+  },
+};
+
+fs.writeFileSync(file, JSON.stringify(m, null, 2) + '\n');
+JS
+}
+
+# Validates a staged build: every path the manifest references exists, and every JS file parses.
+# Args: stagedir label
+check_stage() {
+  local dir="$1" label="$2"
+  node - "$dir" "$label" <<'JS'
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const vm = require('vm');
+const { spawnSync } = require('child_process');
+const [dir, label] = process.argv.slice(2);
+const fail = (msg) => { console.error(`${label}: ${msg}`); process.exit(1); };
+
+const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+const refs = new Set();
+const add = (p) => { if (typeof p === 'string') refs.add(p); };
+const addIcons = (icons) => { if (icons) Object.values(icons).forEach(add); };
+
+add(manifest.background?.service_worker);
+(manifest.background?.scripts || []).forEach(add);
+add(manifest.action?.default_popup);
+add(manifest.action?.default_icon);
+addIcons(manifest.action?.default_icon);
+addIcons(manifest.icons);
+for (const cs of manifest.content_scripts || []) (cs.js || []).forEach(add);
+if (manifest.options_page) add(manifest.options_page);
+
+for (const ref of refs) {
+  if (!fs.existsSync(path.join(dir, ref))) fail(`manifest references missing file: ${ref}`);
+}
+
+// Every shipped .js must at least parse. popup.js and background.js may use ESM; classic
+// scripts must not use import/export.
+const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+  const p = path.join(d, e.name);
+  return e.isDirectory() ? walk(p) : (e.name.endsWith('.js') ? [p] : []);
+});
+// Syntax-check each script the way the target engine will load it: module scripts are parsed as
+// ESM by a child node (vm.SourceTextModule needs an experimental flag), classic ones via vm.
+const isModule = (file) =>
+  manifest.background?.type === 'module' &&
+  file === path.join(dir, manifest.background.service_worker);
+
+for (const file of walk(dir)) {
+  const source = fs.readFileSync(file, 'utf8');
+  if (isModule(file)) {
+    const tmp = path.join(os.tmpdir(), `shellbridge-check-${process.pid}.mjs`);
+    fs.writeFileSync(tmp, source);
+    const run = spawnSync(process.execPath, ['--check', tmp], { encoding: 'utf8' });
+    fs.unlinkSync(tmp);
+    if (run.status !== 0) fail(`${path.relative(dir, file)}: ${run.stderr.trim()}`);
+    continue;
+  }
+  try {
+    new vm.Script(source, { filename: file });
+  } catch (error) {
+    fail(`${path.relative(dir, file)}: ${error.message}`);
+  }
+}
+
+if (!manifest.name || !manifest.version) fail('manifest missing name or version');
+if (manifest.manifest_version !== 3) fail('manifest_version must be 3');
+if (label.includes('firefox') && !manifest.browser_specific_settings?.gecko?.id) {
+  fail('firefox build missing browser_specific_settings.gecko.id');
+}
+console.log(`${label}: manifest ok (${refs.size} references, version ${manifest.version})`);
+JS
+}
+
+zip_stage() {
+  local dir="$1" archive="$2"
+  [ -f "$archive" ] && rm -f "$archive"
+  # -X drops mtimes and extra attributes so the archive is reproducible for a given tree.
+  (cd "$dir" && zip -qrX "$archive" . -x '*.DS_Store' '__MACOSX/*')
+  echo "  -> $archive ($(du -h "$archive" | cut -f1))"
+}
+
+if [ "$build_chrome" -eq 1 ]; then
+  dir="$out/shellbridge-chrome-$version"
+  echo "chrome  stage $dir"
+  stage "$dir"
+  check_stage "$dir" "chrome"
+  zip_stage "$dir" "$out/shellbridge-chrome-$version.zip"
+  [ "$keep" -eq 1 ] || rm -rf "$dir"
+fi
+
+if [ "$build_firefox" -eq 1 ]; then
+  dir="$out/shellbridge-firefox-$version"
+  echo "firefox stage $dir"
+  stage "$dir"
+  adapt_manifest_for_firefox "$dir"
+  check_stage "$dir" "firefox"
+  zip_stage "$dir" "$out/shellbridge-firefox-$version.zip"
+  [ "$keep" -eq 1 ] || rm -rf "$dir"
+fi
+
+echo
+echo "done. Packages in $out"
+ls -1 "$out"/*.zip
