@@ -35,11 +35,11 @@ function updateToggle() {
 // Download files are published under this folder; the names change with each release.
 const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
 
-// oneLiner downloads the installer, stores the daemon binary at `binary`, and prints the token.
+// oneLiner downloads the daemon, stores the daemon binary at `binary`, and prints the token.
 const PLATFORM_DETAILS = {
   windows: {
     label: "Windows (PowerShell)",
-    oneLiner: `$d="$env:LOCALAPPDATA\\Programs\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge-Setup.exe -OutFile "$d\\shellbridge.exe"; & "$d\\shellbridge.exe" token`,
+    oneLiner: `$d="$env:LOCALAPPDATA\\Programs\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge.exe -OutFile "$d\\shellbridge.exe"; & "$d\\shellbridge.exe" token`,
     binary: "%LOCALAPPDATA%\\Programs\\ShellBridge\\shellbridge.exe",
     installCmd: `& "$env:LOCALAPPDATA\\Programs\\ShellBridge\\shellbridge.exe" install`,
   },
@@ -82,7 +82,7 @@ function buildInstallPrompt(selected, provider) {
   ];
   if (info.oneLiner) {
     lines.push(
-      `Step 1. Give me this one command to run in my terminal. It downloads the installer from the site, stores the daemon binary at ${info.binary}, and prints the auth token:`,
+      `Step 1. Give me this one command to run in my terminal. It downloads the daemon from the site, stores the daemon binary at ${info.binary}, and prints the auth token:`,
       "```",
       info.oneLiner,
       "```",

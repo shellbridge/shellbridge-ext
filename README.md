@@ -16,13 +16,13 @@ Only Gemini is free. Every other provider is a stub adapter and needs an activat
 
 ## Install & Start Daemon
 
-Download the installer for your platform and run it:
+Download the daemon for your platform and run it:
 
-- Windows: `ShellBridge-Setup.exe`
+- Windows: `ShellBridge.exe`. No installer: double-click it to start the daemon. Keep it in a folder you will not move, then run `ShellBridge.exe install` once if you want it to start at sign-in (this records the exe's current path).
 - macOS: `ShellBridge.pkg`
 - Linux: the `.deb` or `.rpm` package, or the install script
 
-The installer registers the daemon as a background service for your user account (never as root or SYSTEM). Check it with `shellbridge status`.
+The daemon runs for your user account (never as root or SYSTEM). Check it with `shellbridge status`.
 
 Alternatively, open `https://gemini.google.com/`, open the ShellBridge extension popup, select your platform, and click **Send Install Prompt** to have Gemini walk you through the steps.
 
@@ -75,7 +75,7 @@ parse.
 The Firefox package differs from the Chrome one in its manifest only. Firefox has no background
 service workers, so the build swaps `background.service_worker` for an event page
 (`background.scripts`) and drops `type`. It also adds `browser_specific_settings.gecko`: the
-permanent add-on ID (`shellbridge@dpax.fr`, override with `--firefox-id`), `strict_min_version`
+permanent add-on ID (`shellbridge-firefox@dpax.fr`, override with `--firefox-id`), `strict_min_version`
 142 (Firefox for Android accepts `data_collection_permissions` only from 142), and `data_collection_permissions`, which AMO requires for new
 submissions. The extension scripts call `browser.*` only when it exists and fall back to
 `chrome.*` otherwise, because Firefox's `chrome.*` methods are callback-style while Chrome's are

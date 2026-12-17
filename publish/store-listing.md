@@ -29,7 +29,7 @@ What it does:
 
 Setup:
 
-1. Install the ShellBridge daemon from https://shellbridge.dpax.fr/#download (Windows installer or Linux .deb / .rpm). It runs as a background service for your user account, never as root or SYSTEM.
+1. Download the ShellBridge daemon from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe or Linux .deb / .rpm) and run it. It runs for your user account, never as root or SYSTEM.
 2. Open the extension popup, paste the daemon token from `~/.shellbridge/token` (`%USERPROFILE%\.shellbridge\token` on Windows), and save it.
 3. Open a supported provider page and use the panel to start a session.
 
