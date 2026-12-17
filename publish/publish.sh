@@ -20,7 +20,8 @@
 #   background.scripts (an event page) and drops "type".
 # - The add-on ID is mandatory for MV3 signing and permanent once AMO signs it. Set it here or
 #   pass --firefox-id / SHELLBRIDGE_FIREFOX_ID. Format: name@domain.
-# - data_collection_permissions is mandatory for new AMO submissions since 2025-11-03.
+# - data_collection_permissions is mandatory for new AMO submissions since 2025-11-03. It needs
+#   strict_min_version 142.0 or later, which Firefox for Android requires.
 #
 # Requires: zip and node (WSL: bash publish/publish.sh). Nothing else.
 set -euo pipefail
@@ -130,7 +131,9 @@ m.background = { scripts: [m.background.service_worker] };
 m.browser_specific_settings = {
   gecko: {
     id: firefoxId,
-    strict_min_version: '140.0', // first release supporting data_collection_permissions
+    // 142 is the first Firefox for Android release that accepts data_collection_permissions;
+    // a lower minimum makes AMO reject the package.
+    strict_min_version: '142.0',
     data_collection_permissions: { required: ['none'] },
   },
 };

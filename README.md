@@ -76,7 +76,7 @@ The Firefox package differs from the Chrome one in its manifest only. Firefox ha
 service workers, so the build swaps `background.service_worker` for an event page
 (`background.scripts`) and drops `type`. It also adds `browser_specific_settings.gecko`: the
 permanent add-on ID (`shellbridge@dpax.fr`, override with `--firefox-id`), `strict_min_version`
-140 (required by the next key), and `data_collection_permissions`, which AMO requires for new
+142 (Firefox for Android accepts `data_collection_permissions` only from 142), and `data_collection_permissions`, which AMO requires for new
 submissions. The extension scripts call `browser.*` only when it exists and fall back to
 `chrome.*` otherwise, because Firefox's `chrome.*` methods are callback-style while Chrome's are
 promise-based.
