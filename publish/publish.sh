@@ -6,6 +6,8 @@
 #   bash publish/publish.sh --firefox       # Firefox package only
 #   bash publish/publish.sh --version 0.3.0 # override the manifest version
 #   bash publish/publish.sh --keep          # keep the unpacked staging directories
+#   bash publish/publish.sh --bump patch    # raise manifest.json 0.2.1 -> 0.2.2, then build
+#                                           # (patch | minor | major)
 #
 # Output (publish/dist/, gitignored):
 #   shellbridge-chrome-<version>.zip   upload to the Chrome Web Store
@@ -29,8 +31,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/publish/dist"
 
-firefox_id="${SHELLBRIDGE_FIREFOX_ID:-shellbridge@dpax.fr}"
+firefox_id="${SHELLBRIDGE_FIREFOX_ID:-shellbridge-firefox@dpax.fr}"
 version=""
+bump=""
 build_chrome=0
 build_firefox=0
 keep=0
@@ -47,6 +50,7 @@ while [ $# -gt 0 ]; do
     --firefox) build_firefox=1 ;;
     --version) shift; [ $# -ge 1 ] || usage; version="$1" ;;
     --firefox-id) shift; [ $# -ge 1 ] || usage; firefox_id="$1" ;;
+    --bump) shift; [ $# -ge 1 ] || usage; bump="$1" ;;
     --keep) keep=1 ;;
     -h|--help) usage ;;
     *) die "unknown option: $1 (try --help)" ;;
@@ -60,6 +64,27 @@ command -v node >/dev/null 2>&1 || die "node not found"
 
 cd "$root"
 [ -f manifest.json ] || die "run from the extension tree (manifest.json not found)"
+
+# The manifest is the single source of the extension version (the release workflow checks its tag
+# against it). --bump rewrites that one line in place, keeping the rest of the file untouched.
+if [ -n "$bump" ]; then
+  [ -z "$version" ] || die "--bump and --version cannot be used together"
+  case "$bump" in patch|minor|major) ;; *) die "--bump takes patch, minor or major" ;; esac
+  node - manifest.json "$bump" <<'JS'
+const fs = require('fs');
+const [file, part] = process.argv.slice(2);
+const text = fs.readFileSync(file, 'utf8');
+const match = text.match(/^  "version": "(\d+)\.(\d+)\.(\d+)"/m);
+if (!match) { console.error('publish: no top-level "version": "X.Y.Z" in manifest.json'); process.exit(1); }
+let [major, minor, patch] = match.slice(1).map(Number);
+if (part === 'major') { major += 1; minor = 0; patch = 0; }
+else if (part === 'minor') { minor += 1; patch = 0; }
+else { patch += 1; }
+const next = `${major}.${minor}.${patch}`;
+fs.writeFileSync(file, text.replace(match[0], `  "version": "${next}"`));
+console.log(`manifest.json version ${match[0].match(/"(\d[\d.]*)"$/)[1]} -> ${next}`);
+JS
+fi
 
 if [ -z "$version" ]; then
   version="$(node -p "require('./manifest.json').version")"
