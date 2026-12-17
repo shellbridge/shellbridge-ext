@@ -1,0 +1,48 @@
+name: release
+
+# Pushing a tag vX.Y.Z builds the store packages and attaches them to a GitHub release of the same name.
+# The tag must match the version in manifest.json, so a release can never carry packages of another version.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches manifest version
+        run: |
+          version="$(node -p "require('./manifest.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match manifest version v$version" >&2
+            exit 1
+          fi
+
+      - name: Build store packages
+        run: bash publish/publish.sh
+
+      - name: Checksums
+        working-directory: publish/dist
+        run: sha256sum shellbridge-chrome-*.zip shellbridge-firefox-*.zip > SHA256SUMS.txt
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets=(publish/dist/shellbridge-chrome-*.zip publish/dist/shellbridge-firefox-*.zip publish/dist/SHA256SUMS.txt)
+          # Pre-release tags (containing "-", e.g. v0.3.0-rc1) are marked as pre-releases on GitHub.
+          prerelease=()
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "ShellBridge extension $GITHUB_REF_NAME" --generate-notes "${prerelease[@]}"
+          fi
