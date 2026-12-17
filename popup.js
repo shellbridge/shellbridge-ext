@@ -32,43 +32,81 @@ function updateToggle() {
   toggleLabel.textContent = `ShellBridge ${isEnabled ? "ON" : "OFF"}`;
 }
 
+// Download files are published under this folder; the names change with each release.
+const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
+
+// oneLiner downloads the installer, stores the daemon binary at `binary`, and prints the token.
 const PLATFORM_DETAILS = {
   windows: {
     label: "Windows (PowerShell)",
-    installer: "ShellBridge-Setup.exe",
-    tokenPath: "%USERPROFILE%\\.shellbridge\\token",
+    oneLiner: `$d="$env:LOCALAPPDATA\\Programs\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge-Setup.exe -OutFile "$d\\shellbridge.exe"; & "$d\\shellbridge.exe" token`,
+    binary: "%LOCALAPPDATA%\\Programs\\ShellBridge\\shellbridge.exe",
+    installCmd: `& "$env:LOCALAPPDATA\\Programs\\ShellBridge\\shellbridge.exe" install`,
   },
   linux: {
     label: "Linux",
-    installer: "the .deb/.rpm package or the install script",
-    tokenPath: "~/.shellbridge/token",
+    oneLiner: `d=~/.local/bin && mkdir -p "$d" && t=$(mktemp -d) && curl -fsSL ${DOWNLOAD_BASE}shellbridge_0.0.3_linux_$(dpkg --print-architecture).deb -o "$t/sb.deb" && dpkg-deb -x "$t/sb.deb" "$t/x" && install -m 0755 "$t/x/usr/bin/shellbridge" "$d/shellbridge" && "$d/shellbridge" token`,
+    binary: "~/.local/bin/shellbridge",
+    installCmd: "~/.local/bin/shellbridge install",
   },
   macos: {
     label: "macOS",
-    installer: "ShellBridge.pkg",
-    tokenPath: "~/.shellbridge/token",
+    oneLiner: null, // no macOS build is published yet
   },
 };
 
-function buildInstallPrompt(selected) {
+// Providers that run without a license. Mirrors internal/providers in the daemon.
+const FREE_PROVIDERS = ["gemini"];
+const PROVIDER_BY_HOST = {
+  "gemini.google.com": "gemini",
+  "chatgpt.com": "chatgpt",
+  "claude.ai": "claude",
+  "chat.deepseek.com": "deepseek",
+  "www.deepseek.com": "deepseek",
+  "copilot.com": "copilot",
+  "copilot.cloud.microsoft": "copilot",
+};
+
+function buildInstallPrompt(selected, provider) {
   const info = PLATFORM_DETAILS[selected] || PLATFORM_DETAILS.windows;
-  return [
-    `Please explain step by step how to install the ShellBridge local daemon on ${info.label}.`,
+  const free = FREE_PROVIDERS.includes(provider);
+  const licenseLine = free
+    ? `${provider} is free: it needs no license.`
+    : `${provider} needs a ShellBridge license key. The daemon refuses its requests without one.`;
+  const lines = [
+    `Please help me install the ShellBridge local daemon on ${info.label}.`,
     "",
-    "Context about ShellBridge:",
-    "- It is a single native binary that runs as a background service for my user account.",
-    `- Install it by downloading ${info.installer} from ${DOWNLOAD_URL} and running it.`,
-    "- It listens only on `http://127.0.0.1:43110`.",
-    `- On first startup it saves its auth token to \`${info.tokenPath}\`.`,
+    `Site: ${DOWNLOAD_URL}`,
+    `Provider: ${provider}. ${licenseLine}`,
     "",
-    "Please guide me through:",
-    `1. Downloading ${info.installer} from ${DOWNLOAD_URL} and running it.`,
-    "2. Checking that the service is running (`shellbridge status`).",
-    "3. Finding the token file and pasting its contents into the ShellBridge popup, then testing the connection.",
-    "4. Activating my license key in the popup if the status shows no license.",
+  ];
+  if (info.oneLiner) {
+    lines.push(
+      `Step 1. Give me this one command to run in my terminal. It downloads the installer from the site, stores the daemon binary at ${info.binary}, and prints the auth token:`,
+      "```",
+      info.oneLiner,
+      "```",
+      "Then ask me to send you the token it prints.",
+      "",
+      "Step 2. When I send the token, tell me to paste it into the ShellBridge popup under Shared secret token, then click Save Settings and Test Connection.",
+      "",
+      "Step 3. Give me the command that runs the daemon executable with the install argument, which registers it as a per-user service:",
+      "```",
+      info.installCmd,
+      "```",
+    );
+  } else {
+    lines.push("The site does not publish a macOS build yet. Tell me that and stop; do not invent a download link.");
+  }
+  lines.push(
     "",
-    "Keep explanations concise and help me troubleshoot if any step fails.",
-  ].join("\n");
+    free
+      ? "Step 4. No license is needed for this provider."
+      : "Step 4. Tell me to enter my license key in the popup with Activate, or run `shellbridge license activate <key>`. Keys are sold on the site.",
+    "",
+    "Keep it concise and help me troubleshoot if a step fails.",
+  );
+  return lines.join("\n");
 }
 
 function describeLicense(license) {
@@ -234,7 +272,6 @@ const SUPPORTED_HOSTS = [
 ];
 
 sendInstallPrompt.addEventListener("click", async () => {
-  const prompt = buildInstallPrompt(platform.value || "windows");
   status.textContent = "Sending prompt...";
 
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
@@ -254,6 +291,8 @@ sendInstallPrompt.addEventListener("click", async () => {
     status.textContent = `${hostname || "This page"} is not a supported chat — open one of: ${SUPPORTED_HOSTS.join(", ")}`;
     return;
   }
+
+  const prompt = buildInstallPrompt(platform.value || "windows", PROVIDER_BY_HOST[hostname]);
 
   let ensured;
   try {

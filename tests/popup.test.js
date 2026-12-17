@@ -269,7 +269,7 @@ test('the install prompt points to the download page on every platform', async (
     await ids.get('sendInstallPrompt').click();
     assert.equal(sent.length, 1, `${platform}: one prompt must be sent`);
     assert.equal(sent[0].type, 'SEND_PROMPT');
-    assert.match(sent[0].prompt, /from https:\/\/shellbridge\.dpax\.fr\/#download and running it\./, `${platform}: download URL missing`);
+    assert.match(sent[0].prompt, /Site: https:\/\/shellbridge\.dpax\.fr\/#download/, `${platform}: site link missing`);
     assert.doesNotMatch(sent[0].prompt, /download page/, `${platform}: prompt must name the URL, not a page`);
   }
 });
