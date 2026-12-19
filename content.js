@@ -609,9 +609,6 @@ Await the user's instructions.`;
 
   function onStorageChanged(changes, areaName) {
     if (dead || areaName !== 'local') return;
-    if (changes.daemonUrl || changes.token) {
-      checkDaemonHealth();
-    }
     if (!changes.enabled) return;
     const nextEnabled = Boolean(changes.enabled.newValue);
     if (nextEnabled === state.enabled) return;

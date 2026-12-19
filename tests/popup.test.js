@@ -10,7 +10,7 @@ const POPUP_JS = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8')
 // Every element the popup asks for, and the ids popup.html must therefore carry. popup.js is a module
 // that runs on load, so these are checked against the real markup before it is executed.
 const REQUIRED_IDS = [
-  'daemonUrl', 'token', 'toggle', 'toggleLabel', 'save', 'test', 'platform', 'sendInstallPrompt', 'status',
+  'toggle', 'toggleLabel', 'test', 'platform', 'sendInstallPrompt', 'status',
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
 ];
@@ -62,7 +62,7 @@ function boot({ health = null, sent = [] } = {}) {
       getElementById: (id) => ids.get(id) ?? element(id),
     },
     chrome: {
-      storage: { local: { get: async () => ({ enabled: false, daemonUrl: 'http://127.0.0.1:43110', token: 't', platform: 'windows' }), set: async () => {} } },
+      storage: { local: { get: async () => ({ enabled: false, platform: 'windows' }), set: async () => {} } },
       tabs: {
         query: async () => [{ id: 1, url: 'https://chatgpt.com/' }],
         sendMessage: async (tabId, message) => {
@@ -285,4 +285,35 @@ test('a successful activation clears the key and collapses the form', async () =
   assert.equal(ids.get('licenseForm').hidden, true);
   assert.equal(ids.get('changeKey').hidden, false);
   assert.equal(ids.get('status').textContent, 'License activated');
+});
+
+test('the popup has no token, daemon URL or save control', () => {
+  assert.doesNotMatch(POPUP_HTML, /id="(daemonUrl|token|save)"/);
+  assert.doesNotMatch(POPUP_HTML, /Shared secret token|Save Settings/);
+  assert.doesNotMatch(POPUP_JS, /daemonUrl|X-ShellBridge-Token|43110/);
+});
+
+test('the Windows install prompt downloads ShellBridge.exe and says to run it once', async () => {
+  const sent = [];
+  const ids = boot({ health: null, sent });
+  await settle();
+  ids.get('platform').value = 'windows';
+  await ids.get('sendInstallPrompt').click();
+  const prompt = sent[0].prompt;
+  assert.match(prompt, /ShellBridge\.exe/);
+  assert.match(prompt, /runs it once/);
+  assert.match(prompt, /Test Connection/);
+  assert.doesNotMatch(prompt, /token|43110|0\.0\.3/i);
+});
+
+test('the Linux install prompt uses the site package and no pinned version', async () => {
+  const sent = [];
+  const ids = boot({ health: null, sent });
+  await settle();
+  ids.get('platform').value = 'linux';
+  await ids.get('sendInstallPrompt').click();
+  const prompt = sent[0].prompt;
+  assert.match(prompt, /shellbridge install/);
+  assert.match(prompt, /Download section/);
+  assert.doesNotMatch(prompt, /0\.0\.3|token|curl/);
 });

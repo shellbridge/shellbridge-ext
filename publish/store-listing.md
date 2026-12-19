@@ -14,7 +14,7 @@ fields from their dashboards, not from `manifest.json`: the manifest only carrie
 | Support email | support@dpax.fr |
 | Support website | https://shellbridge.dpax.fr/ |
 | License | MIT (see `LICENSE`), copyright ShellBridge contributors |
-| Privacy | The extension sends prompts and command output only to the ShellBridge daemon on `127.0.0.1`. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
+| Privacy | The extension sends prompts and command output only to the ShellBridge native host on this computer, through the browser's native messaging channel. It makes no network requests of its own. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
 
 ## Description
 
@@ -24,13 +24,13 @@ What it does:
 
 - Works on Gemini, ChatGPT, Claude, DeepSeek and Microsoft Copilot pages.
 - Adds a floating ShellBridge panel with one-click prompts, including the first-turn setup prompt.
-- Talks only to the daemon on `127.0.0.1:43110`, protected by a token saved on your machine.
+- Talks only to the ShellBridge host on your computer, through the browser's native messaging channel. No port is opened and no token is needed.
 - Lets you switch the bridge ON or OFF at any time; the panel is hidden while it is off.
 
 Setup:
 
-1. Download the ShellBridge daemon from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe or Linux .deb / .rpm) and run it. It runs for your user account, never as root or SYSTEM.
-2. Open the extension popup, paste the daemon token from `~/.shellbridge/token` (`%USERPROFILE%\.shellbridge\token` on Windows), and save it.
+1. Download ShellBridge from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe, or Linux .deb / .rpm) and run it once. It registers the host for your user account only, never as root or SYSTEM, and installs no service.
+2. Open the extension popup and click Test Connection.
 3. Open a supported provider page and use the panel to start a session.
 
 Licensing:
@@ -42,5 +42,6 @@ Support: support@dpax.fr, or https://shellbridge.dpax.fr/.
 
 ## Notes for reviewers
 
-- The extension only needs access to the listed provider hosts, `127.0.0.1` for the daemon, and the `activeTab`, `scripting`, `storage` and `tabs` permissions.
-- The daemon is a separate native install; the extension alone does not run commands.
+- The extension needs access to the listed provider hosts and the `activeTab`, `nativeMessaging`, `scripting`, `storage` and `tabs` permissions.
+- `nativeMessaging` is used only to start the ShellBridge host and exchange its messages with the popup and the provider pages. The extension has no loopback host permission and sends no network requests to the host.
+- The host is a separate native install; the extension alone does not run commands.

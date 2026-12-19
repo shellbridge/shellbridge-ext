@@ -4,9 +4,78 @@ const api = globalThis.browser ?? globalThis.chrome;
 
 const DEFAULTS = {
   enabled: false,
-  daemonUrl: 'http://127.0.0.1:43110',
-  token: '',
 };
+
+// The ShellBridge host is a native messaging application: the browser starts it on connectNative and
+// talks to it over stdin/stdout. Its name must match the manifest written by `shellbridge install`.
+const NATIVE_HOST = 'com.shellbridge.host';
+
+// Requests in flight, keyed by req_id. The host may answer out of order (EXEC can take 25 s while
+// HEALTH is answered at once), so every reply is routed by its id.
+const pending = new Map();
+let nativePort = null;
+let nextRequestId = 1;
+
+// An open native port does not keep a Manifest V3 event page alive: the browser can unload it while a
+// long EXEC is still running, and the host would be killed with it. While requests are pending, an
+// extension API call every KEEPALIVE_MS keeps the page active. Mitigation, not a verified guarantee.
+const KEEPALIVE_MS = 20000;
+let keepAliveTimer = null;
+
+function syncKeepAlive() {
+  if (pending.size > 0 && keepAliveTimer === null) {
+    keepAliveTimer = setInterval(() => {
+      Promise.resolve(api.runtime.getPlatformInfo?.()).catch(() => {});
+    }, KEEPALIVE_MS);
+  } else if (pending.size === 0 && keepAliveTimer !== null) {
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
+  }
+}
+
+function failPending(detail) {
+  for (const waiter of pending.values()) waiter.reject(new Error(detail));
+  pending.clear();
+  syncKeepAlive();
+}
+
+function connectHost() {
+  if (nativePort) return nativePort;
+  const port = api.runtime.connectNative(NATIVE_HOST);
+  port.onMessage.addListener((reply) => {
+    const waiter = pending.get(reply?.req_id);
+    if (!waiter) return;
+    pending.delete(reply.req_id);
+    syncKeepAlive();
+    waiter.resolve(reply);
+  });
+  port.onDisconnect.addListener((closed) => {
+    if (nativePort === port) nativePort = null;
+    const reason = closed?.error?.message || api.runtime.lastError?.message || 'host closed the connection';
+    failPending(`ShellBridge host disconnected: ${reason}`);
+  });
+  nativePort = port;
+  return port;
+}
+
+// Sends one request to the host and resolves with its reply: { req_id, status, body }, where status is
+// an HTTP-style code and body the JSON the host returns for it. Connects on demand, so a host that
+// exited (browser disconnect, crash, or an idle event page) is restarted by the next request.
+function requestHost(type, fields = {}) {
+  const req_id = String(nextRequestId++);
+  return new Promise((resolve, reject) => {
+    pending.set(req_id, { resolve, reject });
+    syncKeepAlive();
+    try {
+      connectHost().postMessage({ req_id, type, ...fields });
+    } catch (error) {
+      pending.delete(req_id);
+      syncKeepAlive();
+      nativePort = null;
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
 
 // host -> content script files, in manifest order (protocol.js before base.js).
 const PROVIDERS = {
@@ -99,6 +168,17 @@ async function getSettings() {
   return { ...DEFAULTS, ...stored };
 }
 
+// Maps a host reply onto the response shape the popup and content scripts expect.
+function hostResult(reply, onOk) {
+  const status = reply?.status;
+  const body = reply?.body ?? {};
+  if (status === 200) return onOk(body);
+  if (status === 402) {
+    return { ok: false, status: 'license_required', error: 'ShellBridge license required. Enter a key in the popup.' };
+  }
+  return { ok: false, error: body.error || `ShellBridge host returned status ${status}` };
+}
+
 api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'ENSURE_CONTENT') {
     (async () => {
@@ -116,81 +196,30 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   (async () => {
-    const settings = await getSettings();
     try {
       if (message.type === 'GET_STATE') {
-        sendResponse({ ok: true, state: settings });
-      } else if (message.type === 'SET_STATE') {
-        await api.storage.local.set(message.state || {});
         sendResponse({ ok: true, state: await getSettings() });
       } else if (message.type === 'TEST_HEALTH') {
-        const response = await fetch(`${settings.daemonUrl}/health`, {
-          headers: { 'X-ShellBridge-Token': settings.token },
-        });
-        if (response.status === 401) {
-          sendResponse({ ok: false, error: 'Invalid daemon token' });
-        } else if (!response.ok) {
-          sendResponse({ ok: false, error: `Daemon returned HTTP ${response.status}` });
-        } else {
-          sendResponse({ ok: true, health: await response.json() });
-        }
+        const reply = await requestHost('HEALTH');
+        sendResponse(hostResult(reply, (health) => ({ ok: true, health })));
       } else if (message.type === 'EXEC_SHELL') {
-        const response = await fetch(`${settings.daemonUrl}/exec`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-ShellBridge-Token': settings.token,
-          },
-          body: JSON.stringify({
-            cmd: message.cmd,
-            cwd: message.cwd || '.',
-            provider: message.provider || '',
-            approval_id: message.approval_id,
-            conversation_id: message.conversation_id || '',
-            whitelist_cwd: message.whitelist_cwd === true,
-          }),
+        const reply = await requestHost('EXEC', {
+          cmd: message.cmd,
+          cwd: message.cwd || '.',
+          provider: message.provider || '',
+          approval_id: message.approval_id,
+          conversation_id: message.conversation_id || '',
+          whitelist_cwd: message.whitelist_cwd === true,
         });
-        if (response.status === 401) {
-          sendResponse({ ok: false, error: 'Invalid daemon token' });
-        } else if (response.status === 402) {
-          sendResponse({
-            ok: false,
-            status: 'license_required',
-            error: 'ShellBridge license required. Enter a key in the popup.',
-          });
-        } else if (!response.ok) {
-          sendResponse({ ok: false, error: `Daemon returned HTTP ${response.status}` });
-        } else {
-          sendResponse({ ok: true, result: await response.json() });
-        }
+        sendResponse(hostResult(reply, (result) => ({ ok: true, result })));
       } else if (message.type === 'ACTIVATE_LICENSE') {
-        const response = await fetch(`${settings.daemonUrl}/license`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-ShellBridge-Token': settings.token,
-          },
-          body: JSON.stringify({ key: String(message.key || '').trim() }),
-        });
-        const body = await response.json().catch(() => ({}));
-        if (response.status === 401) {
-          sendResponse({ ok: false, error: 'Invalid daemon token' });
-        } else if (!response.ok) {
-          sendResponse({ ok: false, error: body.error || `Daemon returned HTTP ${response.status}` });
-        } else {
-          sendResponse({ ok: true, license: body.license });
-        }
+        const reply = await requestHost('LICENSE', { key: String(message.key || '').trim() });
+        sendResponse(hostResult(reply, (body) => ({ ok: true, license: body.license })));
       } else {
         sendResponse({ ok: false, error: 'Unknown message type' });
       }
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      sendResponse({
-        ok: false,
-        error: detail.includes('fetch') || detail.includes('network')
-          ? `Local daemon unreachable at ${settings.daemonUrl}`
-          : detail,
-      });
+      sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   })();
   return true;

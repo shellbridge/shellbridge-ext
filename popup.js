@@ -3,8 +3,6 @@ const api = globalThis.browser ?? globalThis.chrome;
 
 const toggle = document.getElementById("toggle");
 const toggleLabel = document.getElementById("toggleLabel");
-const daemonUrl = document.getElementById("daemonUrl");
-const token = document.getElementById("token");
 const platform = document.getElementById("platform");
 const sendInstallPrompt = document.getElementById("sendInstallPrompt");
 const status = document.getElementById("status");
@@ -35,19 +33,19 @@ function updateToggle() {
 // Download files are published under this folder; the names change with each release.
 const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
 
-// oneLiner downloads the daemon, stores the daemon binary at `binary`, and prints the token.
+// Each platform gets the ShellBridge host installed and registered for this browser. Windows runs
+// ShellBridge.exe once from a one-liner (with no arguments it registers itself). Linux takes the package
+// from the site, whose file names change with each release, so the prompt points at the Download section.
 const PLATFORM_DETAILS = {
   windows: {
     label: "Windows (PowerShell)",
-    oneLiner: `$d="$env:LOCALAPPDATA\\Programs\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge.exe -OutFile "$d\\shellbridge.exe"; & "$d\\shellbridge.exe" token`,
-    binary: "%LOCALAPPDATA%\\Programs\\ShellBridge\\shellbridge.exe",
-    installCmd: `& "$env:LOCALAPPDATA\\Programs\\ShellBridge\\shellbridge.exe" install`,
+    oneLiner: `$d="$env:LOCALAPPDATA\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge.exe -OutFile "$d\\ShellBridge.exe"; & "$d\\ShellBridge.exe"`,
+    binary: "%LOCALAPPDATA%\\ShellBridge\\ShellBridge.exe",
   },
   linux: {
     label: "Linux",
-    oneLiner: `d=~/.local/bin && mkdir -p "$d" && t=$(mktemp -d) && curl -fsSL ${DOWNLOAD_BASE}shellbridge_0.0.3_linux_$(dpkg --print-architecture).deb -o "$t/sb.deb" && dpkg-deb -x "$t/sb.deb" "$t/x" && install -m 0755 "$t/x/usr/bin/shellbridge" "$d/shellbridge" && "$d/shellbridge" token`,
-    binary: "~/.local/bin/shellbridge",
-    installCmd: "~/.local/bin/shellbridge install",
+    oneLiner: null,
+    binary: "/usr/bin/shellbridge",
   },
   macos: {
     label: "macOS",
@@ -74,7 +72,7 @@ function buildInstallPrompt(selected, provider) {
     ? `${provider} is free: it needs no license.`
     : `${provider} needs a ShellBridge license key. The daemon refuses its requests without one.`;
   const lines = [
-    `Please help me install the ShellBridge local daemon on ${info.label}.`,
+    `Please help me install ShellBridge on ${info.label}. ShellBridge is a local host the browser starts on demand, so it runs no background service.`,
     "",
     `Site: ${DOWNLOAD_URL}`,
     `Provider: ${provider}. ${licenseLine}`,
@@ -82,17 +80,16 @@ function buildInstallPrompt(selected, provider) {
   ];
   if (info.oneLiner) {
     lines.push(
-      `Step 1. Give me this one command to run in my terminal. It downloads the daemon from the site, stores the daemon binary at ${info.binary}, and prints the auth token:`,
+      `Step 1. Give me this one command to run in my terminal. It downloads ShellBridge.exe to ${info.binary} and runs it once, which registers ShellBridge for this browser:`,
       "```",
       info.oneLiner,
       "```",
-      "Then ask me to send you the token it prints.",
-      "",
-      "Step 2. When I send the token, tell me to paste it into the ShellBridge popup under Shared secret token, then click Save Settings and Test Connection.",
-      "",
-      "Step 3. Give me the command that runs the daemon executable with the install argument, which registers it as a per-user service:",
+    );
+  } else if (selected === "linux") {
+    lines.push(
+      "Step 1. Tell me to download the .deb package (Debian, Ubuntu) or the .rpm package (Fedora, RHEL) for my CPU from the Download section of the site, install it, then run this once in my terminal. It registers ShellBridge for this browser:",
       "```",
-      info.installCmd,
+      "shellbridge install",
       "```",
     );
   } else {
@@ -100,9 +97,11 @@ function buildInstallPrompt(selected, provider) {
   }
   lines.push(
     "",
+    "Step 2. Tell me to reload the ShellBridge extension, open its popup and click Test Connection.",
+    "",
     free
-      ? "Step 4. No license is needed for this provider."
-      : "Step 4. Tell me to enter my license key in the popup with Activate, or run `shellbridge license activate <key>`. Keys are sold on the site.",
+      ? "Step 3. No license is needed for this provider."
+      : "Step 3. Tell me to enter my license key in the popup with Activate, or run `shellbridge license activate <key>`. Keys are sold on the site.",
     "",
     "Keep it concise and help me troubleshoot if a step fails.",
   );
@@ -211,14 +210,10 @@ async function activateLicense() {
 
 api.storage.local.get({
   enabled: false,
-  daemonUrl: "http://127.0.0.1:43110",
-  token: "",
   platform: "windows",
 }).then(async (state) => {
   isEnabled = Boolean(state.enabled);
   updateToggle();
-  daemonUrl.value = state.daemonUrl;
-  token.value = state.token;
   platform.value = state.platform || "windows";
   licenseBox.hidden = await shouldHideLicense();
   refreshLicense().catch(() => showLicenseUnreachable());
@@ -318,21 +313,7 @@ sendInstallPrompt.addEventListener("click", async () => {
   }
 });
 
-document.getElementById("save").addEventListener("click", async () => {
-  await api.storage.local.set({
-    daemonUrl: daemonUrl.value.trim().replace(/\/$/, ""),
-    token: token.value.trim(),
-    platform: platform.value,
-  });
-  status.textContent = "Settings saved";
-});
-
 document.getElementById("test").addEventListener("click", async () => {
-  await api.storage.local.set({
-    daemonUrl: daemonUrl.value.trim().replace(/\/$/, ""),
-    token: token.value.trim(),
-    platform: platform.value,
-  });
   status.textContent = "Testing...";
   const response = await api.runtime.sendMessage({ type: "TEST_HEALTH" });
   status.textContent = response.ok

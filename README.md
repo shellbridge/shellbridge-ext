@@ -18,7 +18,7 @@ Only Gemini is free. Every other provider is a stub adapter and needs an activat
 
 Download the daemon for your platform and run it:
 
-- Windows: `ShellBridge.exe`. No installer: double-click it to start the daemon. Keep it in a folder you will not move, then run `ShellBridge.exe install` once if you want it to start at sign-in (this records the exe's current path).
+- Windows: `ShellBridge.exe`. No installer: double-click it once. It registers the ShellBridge host for your browsers under your user account (HKCU) and exits. It is not a service and does not start at sign-in; the browser starts the host when the extension needs it. Keep the exe in a folder you will not move, because the registration records its path.
 - macOS: `ShellBridge.pkg`
 - Linux: the `.deb` or `.rpm` package, or the install script
 
@@ -26,17 +26,14 @@ The daemon runs for your user account (never as root or SYSTEM). Check it with `
 
 Alternatively, open `https://gemini.google.com/`, open the ShellBridge extension popup, select your platform, and click **Send Install Prompt** to have Gemini walk you through the steps.
 
-The daemon listens only on `127.0.0.1:43110`. On first startup it saves a generated token to `~/.shellbridge/token` (`%USERPROFILE%\.shellbridge\token` on Windows) with owner-only permissions.
+The extension talks to the host over Chrome/Firefox native messaging (`nativeMessaging`). The browser starts the host on demand and stops it when the browser disconnects, so nothing listens on a port, no token is issued, and no background service is installed.
 
 Configuration:
 
-- `SHELLBRIDGE_WORKSPACE`: workspace boundary (default: current directory)
-- `SHELLBRIDGE_PORT`: loopback port (default: `43110`)
+- `SHELLBRIDGE_WORKSPACE`: workspace boundary (default: `%USERPROFILE%` on Windows, the home directory elsewhere)
 - `SHELLBRIDGE_TIMEOUT_MS`: process timeout (default: `25000`)
 - `SHELLBRIDGE_MAX_OUTPUT_CHARS`: output cap (default: `8000`)
-- `SHELLBRIDGE_TOKEN`: optional shared secret
 - `SHELLBRIDGE_LICENSE`: optional Polar license key, activated on first run when no license state exists
-- `--workspace /path` and `--port 43110`: CLI alternatives
 
 ## License
 
@@ -51,7 +48,7 @@ The license cache (`~/.shellbridge/license.json`) is signed with HMAC-SHA256 ove
 1. Open `chrome://extensions`.
 2. Enable **Developer mode**.
 3. Choose **Load unpacked** and select `extension/`.
-4. Open the ShellBridge popup, paste the daemon token, save it, and test the connection.
+4. Open the ShellBridge popup and click **Test Connection**. If it reports the host is missing, run `ShellBridge.exe` once (Windows) or `shellbridge install` (Linux, macOS) to register the host for this browser.
 5. Turn **ShellBridge ON** in the popup. The floating panel is hidden while it is off.
 6. Open a supported provider page and use **Insert Turn-1 Prompt** in the panel.
 
@@ -81,16 +78,13 @@ submissions. The extension scripts call `browser.*` only when it exists and fall
 `chrome.*` otherwise, because Firefox's `chrome.*` methods are callback-style while Chrome's are
 promise-based.
 
-Firefox origins cannot be pinned in the daemon the way Chrome's can: Firefox derives a random
-`moz-extension://` UUID per profile from the add-on ID, so the ID never appears in the `Origin`
-header. The daemon therefore accepts any `moz-extension://` origin, and the shared token remains
-the authentication — Chrome origins stay pinned to the release extension ID.
+The host trusts the browser, not a token: the native messaging manifests written by `shellbridge install` name the only extension allowed to start it (`shellbridge-firefox@dpax.fr` for Firefox, the release extension ID for Chrome and Edge). The extension has no loopback host permission and makes no HTTP requests.
 
 The icons in `extension/icons/` are generated from the brand masters in `publish/icons/`
 (`bash publish/icons.sh`); `icons/logo.png` is the editable source artwork and is left out of the
 packages.
 
-The first prompt is followed by an `<environment>` block built from the daemon's `/health` answer: OS and architecture, the shell the daemon executes through, the workspace working directory, and the local user. That way the model addresses the machine it actually runs on instead of guessing its shell or paths. With the daemon unreachable the block is left out and the bare prompt is still sent.
+The first prompt is followed by an `<environment>` block built from the host's health reply: OS and architecture, the shell the daemon executes through, the workspace working directory, and the local user. That way the model addresses the machine it actually runs on instead of guessing its shell or paths. With the daemon unreachable the block is left out and the bare prompt is still sent.
 
 Adapters live in `extension/adapters/`: `protocol.js` parses `<shell_call>` blocks, `base.js` holds the shared implementation, and each provider file only declares its selectors. ChatGPT is implemented against every chatgpt.com build in the wild — the signed-in ProseMirror editor (`#prompt-textarea`), the logged-out/mobile "octane" shell's plain textarea (`#mobile-composer-prompt`), and the newer "codex-web" and "composer-rows" builds' `[data-composer-input]` editor, whose assistant turns are tagged with `data-turn` / `data-markdown-text-style` rather than `data-message-author-role`. The logged-out renderer tags no assistant turns at all, so when no tagged turn exists the adapter falls back to code blocks that contain a `<shell_call>`; only those blocks count, so the signed-in path and the response indices are unchanged. Because anonymous chats never leave `/`, their URL cannot identify them, so a root-path chat is scoped to a per-tab `sessionStorage` nonce. Because the composer-rows build ships no stable send-button attribute and localizes its aria-label, `base.js` also searches inside the composer (`[data-composer-footer-responsive]`, `[data-composer-rows]`, `form`) for language-independent submit controls (`button[type="submit"]`, the primary-action arrow icon).
 
@@ -108,7 +102,7 @@ The Copilot adapter serves both Copilot hosts: `copilot.com` (the consumer shell
 
 The Claude adapter is a stub whose selectors still need verification against the live site.
 
-The floating panel's status dot reports the **daemon**, not the toggle: green when `/health` answers, red when it does not, grey while ShellBridge is OFF. With ShellBridge ON it always agrees with *Test Connection*.
+The floating panel's status dot reports the **daemon**, not the toggle: green when the host answers a health request, red when it does not, grey while ShellBridge is OFF. With ShellBridge ON it always agrees with *Test Connection*.
 
 Reloading or updating the extension in `chrome://extensions` leaves content scripts already running in open tabs orphaned: their DOM still works, but every extension API call fails. ShellBridge repairs that on `onInstalled`/`onStartup` by re-injecting the content scripts into every open provider tab, and an orphan that notices a dead extension context replaces its panel with a *Reload this page to reconnect* notice. Clicking **Send Install Prompt** also re-injects on demand, so a stale tab no longer reports the wrong page.
 

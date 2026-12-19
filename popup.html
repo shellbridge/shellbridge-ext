@@ -132,6 +132,7 @@
       .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
       .row input { margin-top: 0; flex: 1; }
       .row select { flex: 1; width: auto; margin-top: 0; }
+      .hint { margin: 0; color: var(--grey); font-size: 12px; }
       #connectionRow { flex-wrap: wrap; }
 
       button {
@@ -233,21 +234,15 @@
         </button>
       </div>
       <div id="connectionBody">
-        <label for="daemonUrl">Daemon URL
-          <input id="daemonUrl" value="http://127.0.0.1:43110">
-        </label>
-        <label for="token">Shared secret token
-          <input id="token" type="password" autocomplete="off">
-        </label>
+        <p class="hint">ShellBridge talks to the local host the browser starts on demand. There is no address or token to configure.</p>
         <div class="row" id="connectionRow">
-          <button id="save" class="primary" type="button">Save Settings</button>
           <button id="test" class="muted-btn" type="button">Test Connection</button>
         </div>
       </div>
     </section>
 
     <section class="card install-box" id="installBox">
-      <div class="card-title">Install &amp; start daemon</div>
+      <div class="card-title">Install ShellBridge</div>
       <label for="platform">Platform</label>
       <div class="row">
         <select id="platform">
