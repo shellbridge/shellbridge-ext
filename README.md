@@ -12,7 +12,7 @@ Supported providers:
 | DeepSeek | `chat.deepseek.com` | Required |
 | Copilot | `copilot.com`, `copilot.cloud.microsoft` | Required |
 
-Only Gemini is free. Every other provider is a stub adapter and needs an activated license before the daemon runs its commands.
+Only Gemini is free. ChatGPT, DeepSeek and Copilot have implemented adapters, Claude is still a stub, and every provider other than Gemini needs an activated license before the daemon runs its commands.
 
 ## Install & Start Daemon
 
