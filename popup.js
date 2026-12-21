@@ -99,7 +99,8 @@ function waitForDownload(id) {
       if (error) reject(error);
       else resolve();
     };
-    const interrupted = () => finish(new Error("the download was interrupted"));
+    // A cancelled save dialog also ends as "interrupted" in the browser.
+    const interrupted = () => finish(new Error("the download was cancelled or interrupted"));
     const onChanged = (delta) => {
       if (delta.id !== id || !delta.state) return;
       if (delta.state.current === "complete") finish();
@@ -113,9 +114,10 @@ function waitForDownload(id) {
   });
 }
 
-// Saves the file in the Downloads folder (a name clash gets a new name) and resolves with its id and full path.
+// Shows the browser's save dialog so the user picks the folder (a name clash gets a new name), then resolves
+// with the download id and the full path the browser saved to. The path is the only way to find the file again.
 async function downloadFile(url) {
-  const id = await api.downloads.download({ url, conflictAction: "uniquify", saveAs: false });
+  const id = await api.downloads.download({ url, conflictAction: "uniquify", saveAs: true });
   await waitForDownload(id);
   const [item] = await api.downloads.search({ id });
   if (!item?.filename) throw new Error("the browser did not report where the file was saved");
@@ -140,6 +142,9 @@ function buildInstallPrompt({ asset, version, path, target, provider }) {
     "",
     `I downloaded ShellBridge ${version} to: ${path}`,
     `Its SHA-256 published on the site is ${asset.sha256}.`,
+    "",
+    `Use this exact full path, file name included, in every command and every step below: ${path}`,
+    "Guide me through the install as a beginner: numbered steps, one action each, and say where to click or what to type before each command.",
     "",
   ];
   let step = 0;
@@ -477,7 +482,7 @@ async function sendPromptToActiveTab(makePrompt) {
   }
 }
 
-// Get daemon: find the build for this computer, download it, show it in Downloads and put the install steps
+// Get daemon: find the build for this computer, download it to the folder the user picks, show it and put the install steps
 // into the active chat. The download happens even when the active tab is not a chat; the status then says so.
 async function getDaemonFlow() {
   status.textContent = "Finding the latest ShellBridge...";

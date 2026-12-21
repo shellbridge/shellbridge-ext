@@ -63,8 +63,8 @@ flowchart LR
 
 **Easiest path:** on a supported chat page, open the popup and click **Get daemon**. The popup:
 
-- downloads the latest build for your system from `shellbridge.dpax.fr` into Downloads,
-- opens that folder with the file selected,
+- downloads the latest build for your system from `shellbridge.dpax.fr`, asking you where to save it,
+- shows the saved file,
 - posts install steps in the chat, including the SHA-256 check.
 
 Check the install any time with:

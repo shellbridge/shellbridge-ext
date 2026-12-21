@@ -94,7 +94,7 @@ function element(id) {
 // background script reports for WHITELIST_LIST and returns after an add or remove.
 // The Get daemon flow: `platformInfo` is what the browser reports; `release` is the site's manifest.json
 // (`fetchStatus` other than 200 makes it fail); `downloadOutcome` is how the browser finishes the file;
-// `downloads` and `shown` record the download requests and the ids opened in Downloads; `tabUrl` is the active tab.
+// `downloads` and `shown` record the download requests and the ids shown to the user; `tabUrl` is the active tab.
 function boot({
   health = null, sent = [], stored = {}, writes = [], whitelist = [], messages = [],
   platformInfo = { os: 'win', arch: 'x86-64' }, release = RELEASE, fetchStatus = 200,
@@ -377,19 +377,24 @@ test('the browser CPU names map onto the release names', () => {
   assert.equal(normalizeArch('arm64'), 'arm64');
 });
 
-test('Get daemon downloads the Windows build, shows it in Downloads and puts the install steps in the chat', async () => {
+test('Get daemon downloads the Windows build with a save dialog, shows it and puts the install steps in the chat', async () => {
   const sent = [];
   const downloads = [];
   const shown = [];
   const ids = boot({ health: null, sent, downloads, shown });
   await settle();
   await ids.get('getDaemon').click();
-  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}ShellBridge.exe`, conflictAction: 'uniquify', saveAs: false }]);
+  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}ShellBridge.exe`, conflictAction: 'uniquify', saveAs: true }]);
   assert.deepEqual(shown, [DOWNLOAD_ID]);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].type, 'SEND_PROMPT');
   const prompt = sent[0].prompt;
   assert.ok(prompt.includes(WINDOWS_PATH), 'the prompt names the downloaded file');
+  assert.ok(
+    prompt.includes(`Use this exact full path, file name included, in every command and every step below: ${WINDOWS_PATH}`),
+    'the model is told to use the exact saved path',
+  );
+  assert.match(prompt, /beginner/);
   assert.match(prompt, /ShellBridge 0\.3\.1/);
   assert.match(prompt, /SHA-256 published on the site is WIN_HASH/);
   assert.match(prompt, /Get-FileHash/);
@@ -427,7 +432,7 @@ test('an interrupted download reports the failure and sends no prompt', async ()
   await settle();
   await ids.get('getDaemon').click();
   assert.deepEqual(sent, []);
-  assert.equal(ids.get('status').textContent, 'Get daemon failed: the download was interrupted');
+  assert.equal(ids.get('status').textContent, 'Get daemon failed: the download was cancelled or interrupted');
 });
 
 test('Get daemon still downloads on a page that is not a chat, and asks for a chat', async () => {
@@ -456,7 +461,7 @@ test('Get daemon on macOS downloads the universal archive and puts the extract a
   });
   await settle();
   await ids.get('getDaemon').click();
-  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}shellbridge_0.3.1_darwin_all.tar.gz`, conflictAction: 'uniquify', saveAs: false }]);
+  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}shellbridge_0.3.1_darwin_all.tar.gz`, conflictAction: 'uniquify', saveAs: true }]);
   assert.equal(sent.length, 1);
   const prompt = sent[0].prompt;
   assert.match(prompt, /install ShellBridge on macOS/);

@@ -43,6 +43,6 @@ Support: support@dpax.fr, or https://shellbridge.dpax.fr/.
 ## Notes for reviewers
 
 - The extension needs access to the listed provider hosts, `https://shellbridge.dpax.fr/*`, and the `activeTab`, `downloads`, `nativeMessaging`, `scripting`, `storage` and `tabs` permissions.
-- `downloads` saves the ShellBridge file that the Get daemon button fetches from `shellbridge.dpax.fr` into the Downloads folder and opens it there. `shellbridge.dpax.fr` is the only site the extension contacts itself, and only on that click.
+- `downloads` asks you where to save the ShellBridge file that the Get daemon button fetches from `shellbridge.dpax.fr`, then shows it to you. `shellbridge.dpax.fr` is the only site the extension contacts itself, and only on that click.
 - `nativeMessaging` is used only to start the ShellBridge host and exchange its messages with the popup and the provider pages. The extension has no loopback host permission and sends no network requests to the host.
 - The host is a separate native install; the extension alone does not run commands.
