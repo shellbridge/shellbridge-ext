@@ -118,7 +118,7 @@ flowchart TD
 | Deactivate | `shellbridge license deactivate` (releases the machine slot) |
 | Online check | Trusted for **24 hours** |
 | Offline grace | Up to **7 days** without a successful check |
-| Free-tier limit | Gemini is capped at **30 commands/minute** and logged |
+| Pacing | Every provider is paced to one command every **2 seconds** (30/min). Excess commands queue and run in turn. Free-tier use is logged |
 | Tamper check | The cache is HMAC-SHA256 signed per machine. Edits, copies from another PC, or a rolled-back clock force an online recheck |
 | Popup | Shows **Change key** once active. Section hidden on `gemini.google.com` |
 
