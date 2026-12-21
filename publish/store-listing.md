@@ -14,7 +14,7 @@ fields from their dashboards, not from `manifest.json`: the manifest only carrie
 | Support email | support@dpax.fr |
 | Support website | https://shellbridge.dpax.fr/ |
 | License | MIT (see `LICENSE`), copyright ShellBridge contributors |
-| Privacy | The extension sends prompts and command output only to the ShellBridge native host on this computer, through the browser's native messaging channel. It makes no network requests of its own. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
+| Privacy | The extension sends prompts and command output only to the ShellBridge native host on this computer, through the browser's native messaging channel. Its only network requests of its own are made when you click Get daemon: it reads the release list and downloads the ShellBridge file from `shellbridge.dpax.fr`. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
 
 ## Description
 
@@ -42,6 +42,7 @@ Support: support@dpax.fr, or https://shellbridge.dpax.fr/.
 
 ## Notes for reviewers
 
-- The extension needs access to the listed provider hosts and the `activeTab`, `nativeMessaging`, `scripting`, `storage` and `tabs` permissions.
+- The extension needs access to the listed provider hosts, `https://shellbridge.dpax.fr/*`, and the `activeTab`, `downloads`, `nativeMessaging`, `scripting`, `storage` and `tabs` permissions.
+- `downloads` saves the ShellBridge file that the Get daemon button fetches from `shellbridge.dpax.fr` into the Downloads folder and opens it there. `shellbridge.dpax.fr` is the only site the extension contacts itself, and only on that click.
 - `nativeMessaging` is used only to start the ShellBridge host and exchange its messages with the popup and the provider pages. The extension has no loopback host permission and sends no network requests to the host.
 - The host is a separate native install; the extension alone does not run commands.

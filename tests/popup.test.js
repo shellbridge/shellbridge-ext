@@ -13,10 +13,25 @@ const POPUP_JS = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8')
 // popup.html loads this before popup.js; it provides the default core prompt and resolver.
 const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
 
+// The site's release list, as served from DOWNLOAD_BASE/manifest.json.
+const DOWNLOAD_BASE = 'https://shellbridge.dpax.fr/downloads/';
+const RELEASE = {
+  version: '0.3.1',
+  tag: 'v0.3.1',
+  files: [
+    { platform: 'windows', name: 'ShellBridge.exe', size: 1, sha256: 'WIN_HASH' },
+    { platform: 'linux', name: 'shellbridge_0.3.1_linux_amd64.deb', size: 1, sha256: 'AMD_HASH' },
+    { platform: 'linux', name: 'shellbridge_0.3.1_linux_arm64.deb', size: 1, sha256: 'ARM_HASH' },
+    { platform: 'linux', name: 'shellbridge-0.3.1-1.x86_64.rpm', size: 1, sha256: 'RPM_HASH' },
+  ],
+};
+const WINDOWS_PATH = 'C:\\Users\\me\\Downloads\\ShellBridge.exe';
+const DOWNLOAD_ID = 7;
+
 // Every element the popup asks for, and the ids popup.html must therefore carry. popup.js is a module
 // that runs on load, so these are checked against the real markup before it is executed.
 const REQUIRED_IDS = [
-  'toggle', 'toggleLabel', 'test', 'platform', 'sendInstallPrompt', 'status',
+  'toggle', 'toggleLabel', 'test', 'getDaemon', 'status',
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
   'corePromptBody', 'toggleCorePrompt', 'corePromptText', 'saveCorePrompt', 'resetCorePrompt',
@@ -76,7 +91,15 @@ function element(id) {
 // A health reply the fake daemon will return; null means "daemon down".
 // `stored` is what storage.local holds; `writes` records every set/remove; `whitelist` is what the
 // background script reports for WHITELIST_LIST and returns after an add or remove.
-function boot({ health = null, sent = [], stored = {}, writes = [], whitelist = [], messages = [] } = {}) {
+// The Get daemon flow: `platformInfo` is what the browser reports; `release` is the site's manifest.json
+// (`fetchStatus` other than 200 makes it fail); `downloadOutcome` is how the browser finishes the file;
+// `downloads` and `shown` record the download requests and the ids opened in Downloads; `tabUrl` is the active tab.
+function boot({
+  health = null, sent = [], stored = {}, writes = [], whitelist = [], messages = [],
+  platformInfo = { os: 'win', arch: 'x86-64' }, release = RELEASE, fetchStatus = 200,
+  downloadOutcome = 'complete', downloadPath = WINDOWS_PATH, downloads = [], shown = [],
+  tabUrl = 'https://chatgpt.com/',
+} = {}) {
   const ids = new Map(REQUIRED_IDS.map((id) => [id, element(id)]));
   let entries = whitelist;
   const sandbox = {
@@ -89,7 +112,7 @@ function boot({ health = null, sent = [], stored = {}, writes = [], whitelist = 
     chrome: {
       storage: {
         local: {
-          get: async () => ({ enabled: false, platform: 'windows', ...stored }),
+          get: async () => ({ enabled: false, ...stored }),
           set: async (values) => {
             writes.push(plain({ op: 'set', values }));
           },
@@ -99,7 +122,7 @@ function boot({ health = null, sent = [], stored = {}, writes = [], whitelist = 
         },
       },
       tabs: {
-        query: async () => [{ id: 1, url: 'https://chatgpt.com/' }],
+        query: async () => [{ id: 1, url: tabUrl }],
         sendMessage: async (tabId, message) => {
           sent.push(message);
           return { ok: true };
@@ -131,10 +154,38 @@ function boot({ health = null, sent = [], stored = {}, writes = [], whitelist = 
       },
     },
   };
+  // Browser APIs for Get daemon. A download reports "in_progress" until its change event fires.
+  let downloadState = 'in_progress';
+  const downloadListeners = new Set();
+  sandbox.chrome.runtime.getPlatformInfo = async () => platformInfo;
+  sandbox.chrome.downloads = {
+    download: async (options) => {
+      downloads.push(plain(options));
+      setTimeout(() => {
+        downloadState = downloadOutcome;
+        for (const listener of downloadListeners) listener({ id: DOWNLOAD_ID, state: { current: downloadOutcome } });
+      }, 0);
+      return DOWNLOAD_ID;
+    },
+    onChanged: {
+      addListener: (listener) => downloadListeners.add(listener),
+      removeListener: (listener) => downloadListeners.delete(listener),
+    },
+    search: async ({ id }) => [{ id, filename: downloadPath, state: downloadState }],
+    show: (id) => {
+      shown.push(id);
+    },
+  };
+  sandbox.fetch = async () => (fetchStatus === 200
+    ? { ok: true, status: 200, json: async () => plain(release) }
+    : { ok: false, status: fetchStatus });
+
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(POPUP_JS, sandbox);
+  // Top-level functions of popup.js, for the pure helpers.
+  ids.popup = (expression) => vm.runInContext(expression, sandbox);
   return ids;
 }
 
@@ -307,18 +358,107 @@ test('the header switch reflects and updates the ShellBridge ON/OFF label', asyn
   assert.equal(ids.get('status').textContent, 'ShellBridge enabled');
 });
 
-test('the install prompt points to the download page on every platform', async () => {
-  for (const platform of ['windows', 'linux', 'macos']) {
-    const sent = [];
-    const ids = boot({ health: null, sent });
-    await settle();
-    ids.get('platform').value = platform;
-    await ids.get('sendInstallPrompt').click();
-    assert.equal(sent.length, 1, `${platform}: one prompt must be sent`);
-    assert.equal(sent[0].type, 'SEND_PROMPT');
-    assert.match(sent[0].prompt, /Site: https:\/\/shellbridge\.dpax\.fr\/#download/, `${platform}: site link missing`);
-    assert.doesNotMatch(sent[0].prompt, /download page/, `${platform}: prompt must name the URL, not a page`);
-  }
+test('pickAsset chooses the Windows build, the Linux .deb for the CPU, and nothing for macOS or an unknown CPU', () => {
+  const pickAsset = boot({ health: null }).popup('pickAsset');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'win', arch: 'amd64' })).name, 'ShellBridge.exe');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'linux', arch: 'amd64' })).name, 'shellbridge_0.3.1_linux_amd64.deb');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'linux', arch: 'arm64' })).name, 'shellbridge_0.3.1_linux_arm64.deb');
+  assert.equal(pickAsset(RELEASE, { os: 'mac', arch: 'arm64' }), null);
+  assert.equal(pickAsset(RELEASE, { os: 'linux', arch: 'riscv64' }), null);
+});
+
+test('the browser CPU names map onto the release names', () => {
+  const normalizeArch = boot({ health: null }).popup('normalizeArch');
+  assert.equal(normalizeArch('x86-64'), 'amd64');
+  assert.equal(normalizeArch('aarch64'), 'arm64');
+  assert.equal(normalizeArch('arm64'), 'arm64');
+});
+
+test('Get daemon downloads the Windows build, shows it in Downloads and puts the install steps in the chat', async () => {
+  const sent = [];
+  const downloads = [];
+  const shown = [];
+  const ids = boot({ health: null, sent, downloads, shown });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}ShellBridge.exe`, conflictAction: 'uniquify', saveAs: false }]);
+  assert.deepEqual(shown, [DOWNLOAD_ID]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, 'SEND_PROMPT');
+  const prompt = sent[0].prompt;
+  assert.ok(prompt.includes(WINDOWS_PATH), 'the prompt names the downloaded file');
+  assert.match(prompt, /ShellBridge 0\.3\.1/);
+  assert.match(prompt, /SHA-256 published on the site is WIN_HASH/);
+  assert.match(prompt, /Get-FileHash/);
+  assert.match(prompt, /Unblock-File/);
+  assert.match(prompt, /Test Connection/);
+  assert.match(prompt, /chatgpt needs a ShellBridge license key/);
+  assert.doesNotMatch(prompt, /dpkg|token|43110/i);
+  assert.equal(ids.get('status').textContent, `Saved ${WINDOWS_PATH}. The install steps are in the chat.`);
+});
+
+test('Get daemon on Linux downloads the .deb for the CPU and installs it with dpkg', async () => {
+  const sent = [];
+  const downloads = [];
+  const path = '/home/me/Downloads/shellbridge_0.3.1_linux_arm64.deb';
+  const ids = boot({
+    health: null, sent, downloads, platformInfo: { os: 'linux', arch: 'aarch64' },
+    downloadPath: path, tabUrl: 'https://gemini.google.com/app',
+  });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.equal(downloads[0].url, `${DOWNLOAD_BASE}shellbridge_0.3.1_linux_arm64.deb`);
+  const prompt = sent[0].prompt;
+  assert.ok(prompt.includes(`sudo dpkg -i "${path}"`), 'the prompt installs the downloaded package');
+  assert.match(prompt, /sha256sum/);
+  assert.match(prompt, /ARM_HASH/);
+  assert.match(prompt, /sudo rpm -i/, 'Fedora and RHEL get the .rpm');
+  assert.match(prompt, /shellbridge install/);
+  assert.match(prompt, /gemini is free: it needs no license/);
+  assert.doesNotMatch(prompt, /Get-FileHash|Unblock-File/);
+});
+
+test('an interrupted download reports the failure and sends no prompt', async () => {
+  const sent = [];
+  const ids = boot({ health: null, sent, downloadOutcome: 'interrupted' });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.deepEqual(sent, []);
+  assert.equal(ids.get('status').textContent, 'Get daemon failed: the download was interrupted');
+});
+
+test('Get daemon still downloads on a page that is not a chat, and asks for a chat', async () => {
+  const sent = [];
+  const downloads = [];
+  const shown = [];
+  const ids = boot({ health: null, sent, downloads, shown, tabUrl: 'https://example.com/' });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.equal(downloads.length, 1);
+  assert.deepEqual(shown, [DOWNLOAD_ID]);
+  assert.deepEqual(sent, []);
+  assert.match(
+    ids.get('status').textContent,
+    /^Saved .*ShellBridge\.exe\. example\.com is not a supported chat\. Open one of: .*Open a supported chat and click Get daemon again/,
+  );
+});
+
+test('Get daemon on macOS downloads nothing, because no macOS build is published', async () => {
+  const downloads = [];
+  const ids = boot({ health: null, downloads, platformInfo: { os: 'mac', arch: 'arm64' } });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.deepEqual(downloads, []);
+  assert.equal(ids.get('status').textContent, 'No macOS build is published yet.');
+});
+
+test('Get daemon reports a site that cannot serve the release list and downloads nothing', async () => {
+  const downloads = [];
+  const ids = boot({ health: null, downloads, fetchStatus: 503 });
+  await settle();
+  await ids.get('getDaemon').click();
+  assert.deepEqual(downloads, []);
+  assert.equal(ids.get('status').textContent, 'Get daemon failed: the site answered 503');
 });
 
 test('a successful activation clears the key and collapses the form', async () => {
@@ -338,31 +478,6 @@ test('the popup has no token, daemon URL or save control', () => {
   assert.doesNotMatch(POPUP_HTML, /id="(daemonUrl|token|save)"/);
   assert.doesNotMatch(POPUP_HTML, /Shared secret token|Save Settings/);
   assert.doesNotMatch(POPUP_JS, /daemonUrl|X-ShellBridge-Token|43110/);
-});
-
-test('the Windows install prompt downloads ShellBridge.exe and says to run it once', async () => {
-  const sent = [];
-  const ids = boot({ health: null, sent });
-  await settle();
-  ids.get('platform').value = 'windows';
-  await ids.get('sendInstallPrompt').click();
-  const prompt = sent[0].prompt;
-  assert.match(prompt, /ShellBridge\.exe/);
-  assert.match(prompt, /runs it once/);
-  assert.match(prompt, /Test Connection/);
-  assert.doesNotMatch(prompt, /token|43110|0\.0\.3/i);
-});
-
-test('the Linux install prompt uses the site package and no pinned version', async () => {
-  const sent = [];
-  const ids = boot({ health: null, sent });
-  await settle();
-  ids.get('platform').value = 'linux';
-  await ids.get('sendInstallPrompt').click();
-  const prompt = sent[0].prompt;
-  assert.match(prompt, /shellbridge install/);
-  assert.match(prompt, /Download section/);
-  assert.doesNotMatch(prompt, /0\.0\.3|token|curl/);
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;

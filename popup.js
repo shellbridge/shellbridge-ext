@@ -3,8 +3,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 
 const toggle = document.getElementById("toggle");
 const toggleLabel = document.getElementById("toggleLabel");
-const platform = document.getElementById("platform");
-const sendInstallPrompt = document.getElementById("sendInstallPrompt");
+const getDaemon = document.getElementById("getDaemon");
 const status = document.getElementById("status");
 const licenseState = document.getElementById("licenseState");
 const licenseKey = document.getElementById("licenseKey");
@@ -33,6 +32,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // Placeholder: replace with the real purchase page before release.
 const BUY_URL = "https://buy.polar.sh/polar_cl_G5WwkWQMRf5HWQEvvRTe30yn4V5dMCl2ulh912q64hs";
 const DOWNLOAD_URL = "https://shellbridge.dpax.fr/#download";
+// Release files are published under this folder; its manifest.json lists the current file names and hashes.
+const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
 let isEnabled = false;
 
 buyLink.href = BUY_URL;
@@ -41,29 +42,6 @@ function updateToggle() {
   toggle.checked = isEnabled;
   toggleLabel.textContent = `ShellBridge ${isEnabled ? "ON" : "OFF"}`;
 }
-
-// Download files are published under this folder; the names change with each release.
-const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
-
-// Each platform gets the ShellBridge host installed and registered for this browser. Windows runs
-// ShellBridge.exe once from a one-liner (with no arguments it registers itself). Linux takes the package
-// from the site, whose file names change with each release, so the prompt points at the Download section.
-const PLATFORM_DETAILS = {
-  windows: {
-    label: "Windows (PowerShell)",
-    oneLiner: `$d="$env:LOCALAPPDATA\\ShellBridge"; New-Item -ItemType Directory -Force $d | Out-Null; Invoke-WebRequest -Uri ${DOWNLOAD_BASE}ShellBridge.exe -OutFile "$d\\ShellBridge.exe"; & "$d\\ShellBridge.exe"`,
-    binary: "%LOCALAPPDATA%\\ShellBridge\\ShellBridge.exe",
-  },
-  linux: {
-    label: "Linux",
-    oneLiner: null,
-    binary: "/usr/bin/shellbridge",
-  },
-  macos: {
-    label: "macOS",
-    oneLiner: null, // no macOS build is published yet
-  },
-};
 
 // Providers that run without a license. Mirrors internal/providers in the daemon.
 const FREE_PROVIDERS = ["gemini"];
@@ -77,46 +55,119 @@ const PROVIDER_BY_HOST = {
   "copilot.cloud.microsoft": "copilot",
 };
 
-function buildInstallPrompt(selected, provider) {
-  const info = PLATFORM_DETAILS[selected] || PLATFORM_DETAILS.windows;
+// Maps browser.runtime.getPlatformInfo() onto the names used by the release manifest. Chrome and Firefox
+// report os as "win" | "mac" | "linux" and arch as "x86-64" | "arm64" | ...
+function normalizeArch(arch) {
+  if (arch === "x86-64" || arch === "x86_64" || arch === "amd64") return "amd64";
+  if (arch === "arm64" || arch === "aarch64") return "arm64";
+  return arch;
+}
+
+async function detectTarget() {
+  const info = await api.runtime.getPlatformInfo();
+  return { os: info.os, arch: normalizeArch(info.arch) };
+}
+
+// The release manifest has one Windows build and one .deb per Linux CPU (names end in _amd64.deb or _arm64.deb).
+// macOS has no build yet, and a CPU without a build gets none either; the caller reports that without downloading.
+function pickAsset(manifest, target) {
+  if (target.os === "win") return manifest.files.find((file) => file.platform === "windows") ?? null;
+  if (target.os === "linux") {
+    return manifest.files.find((file) => file.platform === "linux" && file.name.endsWith(`_${target.arch}.deb`)) ?? null;
+  }
+  return null;
+}
+
+async function fetchManifest() {
+  const response = await fetch(`${DOWNLOAD_BASE}manifest.json`, { cache: "no-store" });
+  if (!response.ok) throw new Error(`the site answered ${response.status}`);
+  const manifest = await response.json();
+  if (typeof manifest?.version !== "string" || !Array.isArray(manifest.files)) {
+    throw new Error("the site's release list has an unexpected shape");
+  }
+  return manifest;
+}
+
+// Resolves once the browser reports the download complete; rejects if it is interrupted. The listener is
+// attached after the download starts, so the state is also checked once in case it already changed.
+function waitForDownload(id) {
+  return new Promise((resolve, reject) => {
+    const finish = (error) => {
+      api.downloads.onChanged.removeListener(onChanged);
+      if (error) reject(error);
+      else resolve();
+    };
+    const interrupted = () => finish(new Error("the download was interrupted"));
+    const onChanged = (delta) => {
+      if (delta.id !== id || !delta.state) return;
+      if (delta.state.current === "complete") finish();
+      else if (delta.state.current === "interrupted") interrupted();
+    };
+    api.downloads.onChanged.addListener(onChanged);
+    api.downloads.search({ id }).then(([item]) => {
+      if (item?.state === "complete") finish();
+      else if (item?.state === "interrupted") interrupted();
+    }, finish);
+  });
+}
+
+// Saves the file in the Downloads folder (a name clash gets a new name) and resolves with its id and full path.
+async function downloadFile(url) {
+  const id = await api.downloads.download({ url, conflictAction: "uniquify", saveAs: false });
+  await waitForDownload(id);
+  const [item] = await api.downloads.search({ id });
+  if (!item?.filename) throw new Error("the browser did not report where the file was saved");
+  return { id, path: item.filename };
+}
+
+// The prompt walks the user through the file that was just downloaded: check it, install it, register it.
+// The browser cannot run the file, so every command is one the user runs and the chat explains.
+function buildInstallPrompt({ asset, version, path, target, provider }) {
+  const isWindows = target.os === "win";
   const free = FREE_PROVIDERS.includes(provider);
   const licenseLine = free
     ? `${provider} is free: it needs no license.`
     : `${provider} needs a ShellBridge license key. The daemon refuses its requests without one.`;
   const lines = [
-    `Please help me install ShellBridge on ${info.label}. ShellBridge is a local host the browser starts on demand, so it runs no background service.`,
+    `Please help me install ShellBridge on ${isWindows ? "Windows" : "Linux"}. ShellBridge is a local host the browser starts on demand, so it runs no background service.`,
     "",
     `Site: ${DOWNLOAD_URL}`,
     `Provider: ${provider}. ${licenseLine}`,
     "",
+    `I downloaded ShellBridge ${version} to: ${path}`,
+    `Its SHA-256 published on the site is ${asset.sha256}.`,
+    "",
   ];
-  if (info.oneLiner) {
-    lines.push(
-      `Step 1. Give me this one command to run in my terminal. It downloads ShellBridge.exe to ${info.binary} and runs it once, which registers ShellBridge for this browser:`,
-      "```",
-      info.oneLiner,
-      "```",
-    );
-  } else if (selected === "linux") {
-    lines.push(
-      "Step 1. Tell me to download the .deb package (Debian, Ubuntu) or the .rpm package (Fedora, RHEL) for my CPU from the Download section of the site, install it, then run this once in my terminal. It registers ShellBridge for this browser:",
-      "```",
-      "shellbridge install",
-      "```",
-    );
-  } else {
-    lines.push("The site does not publish a macOS build yet. Tell me that and stop; do not invent a download link.");
-  }
-  lines.push(
-    "",
-    "Step 2. Tell me to reload the ShellBridge extension, open its popup and click Test Connection.",
-    "",
-    free
-      ? "Step 3. No license is needed for this provider."
-      : "Step 3. Tell me to enter my license key in the popup with Activate, or run `shellbridge license activate <key>`. Keys are sold on the site.",
-    "",
-    "Keep it concise and help me troubleshoot if a step fails.",
+  let step = 0;
+  const nextStep = (text) => lines.push(`Step ${++step}. ${text}`);
+  nextStep(
+    `Tell me to check the file first. It must match the SHA-256 above; stop if it differs. Run this ${isWindows ? "in PowerShell" : "in my terminal"}:`,
   );
+  lines.push(
+    "```",
+    isWindows ? `Get-FileHash -Algorithm SHA256 -LiteralPath "${path}"` : `sha256sum "${path}"`,
+    "```",
+  );
+  if (isWindows) {
+    nextStep(
+      "Tell me to unblock and run the file once in PowerShell. It registers ShellBridge for this browser and starts no service. A SmartScreen or browser warning about an unsigned file is expected once the hash matches:",
+    );
+    lines.push("```", `Unblock-File -LiteralPath "${path}"`, `& "${path}"`, "```");
+  } else {
+    nextStep(
+      "Tell me to install the package with the command below (Debian, Ubuntu). On Fedora or RHEL, instead download the .rpm package from the Download section of the site and install it with `sudo rpm -i`:",
+    );
+    lines.push("```", `sudo dpkg -i "${path}"`, "```");
+    nextStep("Tell me to run this once in my terminal. It registers ShellBridge for this browser:");
+    lines.push("```", "shellbridge install", "```");
+  }
+  nextStep("Tell me to reload the ShellBridge extension, open its popup and click Test Connection.");
+  nextStep(
+    free
+      ? "Tell me that no license is needed for this provider."
+      : "Tell me to enter my license key in the popup with Activate, or run `shellbridge license activate <key>`. Keys are sold on the site.",
+  );
+  lines.push("", "Keep it concise and help me troubleshoot if a step fails.");
   return lines.join("\n");
 }
 
@@ -222,12 +273,10 @@ async function activateLicense() {
 
 api.storage.local.get({
   enabled: false,
-  platform: "windows",
   corePrompt: "",
 }).then(async (state) => {
   isEnabled = Boolean(state.enabled);
   updateToggle();
-  platform.value = state.platform || "windows";
   corePromptText.value = protocol.resolveCorePrompt(state.corePrompt);
   licenseBox.hidden = await shouldHideLicense();
   refreshLicense().catch(() => showLicenseUnreachable());
@@ -359,10 +408,6 @@ toggle.addEventListener("change", async () => {
   status.textContent = isEnabled ? "ShellBridge enabled" : "ShellBridge disabled";
 });
 
-platform.addEventListener("change", async () => {
-  await api.storage.local.set({ platform: platform.value });
-});
-
 const SUPPORTED_HOSTS = [
   "gemini.google.com",
   "chatgpt.com",
@@ -373,50 +418,83 @@ const SUPPORTED_HOSTS = [
   "copilot.cloud.microsoft",
 ];
 
-sendInstallPrompt.addEventListener("click", async () => {
-  status.textContent = "Sending prompt...";
-
+// Puts a prompt into the editor of the active tab when that tab is a supported chat. makePrompt receives the
+// provider of the chat. Resolves with { sent: true } or { sent: false, error } describing why it did not send.
+async function sendPromptToActiveTab(makePrompt) {
   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id) {
-    status.textContent = "No active tab found";
-    return;
-  }
+  if (!tab?.id) return { sent: false, error: "No active tab found." };
 
   let hostname;
   try {
     hostname = new URL(tab.url || "").hostname;
   } catch {
-    status.textContent = "This page has no address to send a prompt to";
-    return;
+    return { sent: false, error: "This page has no address to send a prompt to." };
   }
   if (!SUPPORTED_HOSTS.includes(hostname)) {
-    status.textContent = `${hostname || "This page"} is not a supported chat — open one of: ${SUPPORTED_HOSTS.join(", ")}`;
-    return;
+    return {
+      sent: false,
+      error: `${hostname || "This page"} is not a supported chat. Open one of: ${SUPPORTED_HOSTS.join(", ")}.`,
+    };
   }
-
-  const prompt = buildInstallPrompt(platform.value || "windows", PROVIDER_BY_HOST[hostname]);
 
   let ensured;
   try {
     ensured = await api.runtime.sendMessage({ type: "ENSURE_CONTENT", tabId: tab.id });
   } catch (error) {
-    status.textContent = `Cannot reach the ShellBridge extension: ${error instanceof Error ? error.message : String(error)}`;
-    return;
+    return { sent: false, error: `Cannot reach the ShellBridge extension: ${error instanceof Error ? error.message : String(error)}.` };
   }
   if (!ensured?.ok) {
-    status.textContent = ensured?.status?.startsWith("refused")
-      ? `The browser refused to inject the script into ${hostname} (${ensured.status.replace(/^refused: /, "")})`
-      : `Cannot reach the ShellBridge script on ${hostname}`;
-    return;
+    return {
+      sent: false,
+      error: ensured?.status?.startsWith("refused")
+        ? `The browser refused to inject the script into ${hostname} (${ensured.status.replace(/^refused: /, "")}).`
+        : `Cannot reach the ShellBridge script on ${hostname}.`,
+    };
   }
 
   try {
+    const prompt = makePrompt(PROVIDER_BY_HOST[hostname]);
     const response = await api.tabs.sendMessage(tab.id, { type: "SEND_PROMPT", prompt });
-    status.textContent = response?.ok
-      ? "Install prompt sent"
-      : (response?.error || "Editor unavailable on this page");
+    return response?.ok ? { sent: true } : { sent: false, error: response?.error || "Editor unavailable on this page." };
   } catch (error) {
-    status.textContent = `Sending failed on ${hostname}: ${error instanceof Error ? error.message : String(error)}`;
+    return { sent: false, error: `Sending failed on ${hostname}: ${error instanceof Error ? error.message : String(error)}.` };
+  }
+}
+
+// Get daemon: find the build for this computer, download it, show it in Downloads and put the install steps
+// into the active chat. The download happens even when the active tab is not a chat; the status then says so.
+async function getDaemonFlow() {
+  status.textContent = "Finding the latest ShellBridge...";
+  const target = await detectTarget();
+  const manifest = await fetchManifest();
+  const asset = pickAsset(manifest, target);
+  if (!asset) {
+    status.textContent = target.os === "mac"
+      ? "No macOS build is published yet."
+      : `No ${target.os === "win" ? "Windows" : target.os} ${target.arch} build is published yet.`;
+    return;
+  }
+
+  status.textContent = `Downloading ${asset.name}...`;
+  const { id, path } = await downloadFile(`${DOWNLOAD_BASE}${asset.name}`);
+  api.downloads.show(id);
+
+  const result = await sendPromptToActiveTab((provider) =>
+    buildInstallPrompt({ asset, version: manifest.version, path, target, provider }),
+  );
+  status.textContent = result.sent
+    ? `Saved ${path}. The install steps are in the chat.`
+    : `Saved ${path}. ${result.error} Open a supported chat and click Get daemon again to add the install steps.`;
+}
+
+getDaemon.addEventListener("click", async () => {
+  getDaemon.disabled = true;
+  try {
+    await getDaemonFlow();
+  } catch (error) {
+    status.textContent = `Get daemon failed: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    getDaemon.disabled = false;
   }
 });
 

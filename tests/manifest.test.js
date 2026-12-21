@@ -13,6 +13,11 @@ test('the manifest asks for nativeMessaging and no loopback host permission', ()
   );
 });
 
+test('the manifest asks for downloads and the release host to fetch the daemon from the site', () => {
+  assert.ok(manifest.permissions.includes('downloads'), 'downloads is required to save the daemon file');
+  assert.ok(manifest.host_permissions.includes('https://shellbridge.dpax.fr/*'), 'the release list is fetched from the site');
+});
+
 test('the manifest keeps the permissions the content scripts and popup use', () => {
   for (const permission of ['activeTab', 'scripting', 'storage', 'tabs']) {
     assert.ok(manifest.permissions.includes(permission), `missing ${permission}`);

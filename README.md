@@ -24,7 +24,7 @@ Download the daemon for your platform and run it:
 
 The daemon runs for your user account (never as root or SYSTEM). Check it with `shellbridge status`.
 
-Alternatively, open `https://gemini.google.com/`, open the ShellBridge extension popup, select your platform, and click **Send Install Prompt** to have Gemini walk you through the steps.
+Or let the extension do it: open `https://gemini.google.com/` (or another supported chat), open the ShellBridge extension popup and click **Get daemon**. The popup downloads the latest build for your system from `shellbridge.dpax.fr` into your Downloads folder, opens that folder with the file selected, and puts install steps in the chat so the model can walk you through checking the SHA-256 hash and running the commands. Windows and Linux (amd64 and arm64 `.deb`) are supported; no macOS build is published yet.
 
 The extension talks to the host over Chrome/Firefox native messaging (`nativeMessaging`). The browser starts the host on demand and stops it when the browser disconnects, so nothing listens on a port, no token is issued, and no background service is installed.
 
