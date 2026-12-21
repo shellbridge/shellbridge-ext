@@ -147,7 +147,7 @@ Keep the report factual, structured, and easy to scan. Use compact tables or cod
 - When the task is clear, proceed autonomously within the execution and safety boundaries above.
 - When ShellBridge is unavailable or does not return a result, clearly state the limitation rather than pretending to have executed commands.
 
-Await the user's instructions.`;
+For now, just cknowledge your role and await the user's instructions in one consice line.`;
 
   // Returns the first complete call in `text`, or null. Tolerates attribute
   // order/case/quoting, extra attributes and multi-line bodies.

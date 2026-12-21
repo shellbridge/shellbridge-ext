@@ -1033,6 +1033,55 @@ test('insertAndSend reports a composer that never submits instead of claiming su
   assert.deepEqual(fake.clicked, ['inert']);
 });
 
+// A send that remounts the composer (a first message moves the chat to its own
+// URL) leaves the node captured before the click holding the old draft. The
+// submit did happen, so reading that detached node must not report a failure.
+test('insertAndSend reads the live composer after a send remounts it', async () => {
+  const oldEditor = new TextAreaElement();
+  const newEditor = new TextAreaElement();
+  let mounted = oldEditor;
+  const button = {
+    id: 'send',
+    disabled: false,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    click: () => {
+      mounted = newEditor;
+    },
+  };
+  const document = {
+    querySelector: () => mounted,
+    querySelectorAll: (selector) => {
+      if (selector.includes('stop-icon')) return [];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [mounted];
+      return [button];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('chatgpt', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  assert.equal(result.error, null);
+  assert.equal(oldEditor.value, '<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(newEditor.value, '');
+});
+
 // The composer-rows build has no data-composer-submit, no test id, and a
 // localized aria-label ("Envoyer"), so every declared send selector misses and
 // the panel reported "Send button not found".

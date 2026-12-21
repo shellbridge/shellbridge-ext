@@ -10,6 +10,10 @@
   const DEFAULT_CODE_SELECTOR = 'pre code, code-block code, code-block pre, pre';
   const SEND_DEADLINE_MS = 4000;
   const SEND_POLL_MS = 100;
+  // How long one activated control may take to empty the composer before the
+  // next control (or Enter) is tried. Re-rendering a composer after a send is
+  // not instant; 500 ms was too short for real builds.
+  const COMPOSER_CONSUME_MS = 1500;
   // How far up from the composer the structural send-button search walks.
   const COMPOSER_ANCESTOR_DEPTH = 12;
   // The wrapper that owns a provider's composer and its send control when the
@@ -235,12 +239,18 @@
   }
 
   // The composer is "consumed" once its text is gone: that is the observable
-  // proof a submit handler ran and the message left the box.
-  async function composerConsumed(editor) {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
+  // proof a submit handler ran and the message left the box. The composer is
+  // read through the selector on every poll, not through the node captured
+  // before the click: a send often remounts the editor (a first message moves
+  // the chat to its own URL), and the detached node keeps the old draft text,
+  // which would report a sent message as "did not submit".
+  async function composerConsumed(editorSelector) {
+    const deadline = Date.now() + COMPOSER_CONSUME_MS;
+    do {
       await new Promise((resolve) => setTimeout(resolve, SEND_POLL_MS));
-      if (!editor || !editorText(editor).trim()) return true;
-    }
+      const live = findEditor(editorSelector);
+      if (!live || !editorText(live).trim()) return true;
+    } while (Date.now() < deadline);
     return false;
   }
 
@@ -656,13 +666,13 @@
             buttonTried = true;
             activated = true;
             clickElement(button);
-            if (await composerConsumed(editor)) return { ok: true, error: null };
+            if (await composerConsumed(editorSelector)) return { ok: true, error: null };
           }
           // Enter is the composer's own submit gesture, tried after the button.
           if (editor && !enterTried && !buttonTried) {
             enterTried = true;
             pressEnter(editor);
-            if (await composerConsumed(editor)) return { ok: true, error: null };
+            if (await composerConsumed(editorSelector)) return { ok: true, error: null };
           }
           // Every control was activated (or Enter was) and the draft is still
           // there: waiting out the deadline cannot change that, so report now.
@@ -672,7 +682,8 @@
         }
         // Nothing cleared the composer: report it honestly instead of leaving
         // the draft silently unsent.
-        if (editor && editorText(editor).trim()) {
+        const live = findEditor(editorSelector);
+        if (live && editorText(live).trim()) {
           return { ok: false, error: 'Composer did not submit' };
         }
         return { ok: false, error: 'Send button not found' };
