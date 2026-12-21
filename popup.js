@@ -68,10 +68,12 @@ async function detectTarget() {
   return { os: info.os, arch: normalizeArch(info.arch) };
 }
 
-// The release manifest has one Windows build and one .deb per Linux CPU (names end in _amd64.deb or _arm64.deb).
-// macOS has no build yet, and a CPU without a build gets none either; the caller reports that without downloading.
+// The release manifest has one Windows build, one macOS archive (universal: Intel and Apple Silicon) and one
+// .deb per Linux CPU (names end in _amd64.deb or _arm64.deb). A CPU without a build gets none; the caller
+// reports that without downloading.
 function pickAsset(manifest, target) {
   if (target.os === "win") return manifest.files.find((file) => file.platform === "windows") ?? null;
+  if (target.os === "mac") return manifest.files.find((file) => file.platform === "macos") ?? null;
   if (target.os === "linux") {
     return manifest.files.find((file) => file.platform === "linux" && file.name.endsWith(`_${target.arch}.deb`)) ?? null;
   }
@@ -124,12 +126,14 @@ async function downloadFile(url) {
 // The browser cannot run the file, so every command is one the user runs and the chat explains.
 function buildInstallPrompt({ asset, version, path, target, provider }) {
   const isWindows = target.os === "win";
+  const isMac = target.os === "mac";
+  const osName = isWindows ? "Windows" : isMac ? "macOS" : "Linux";
   const free = FREE_PROVIDERS.includes(provider);
   const licenseLine = free
     ? `${provider} is free: it needs no license.`
     : `${provider} needs a ShellBridge license key. The daemon refuses its requests without one.`;
   const lines = [
-    `Please help me install ShellBridge on ${isWindows ? "Windows" : "Linux"}. ShellBridge is a local host the browser starts on demand, so it runs no background service.`,
+    `Please help me install ShellBridge on ${osName}. ShellBridge is a local host the browser starts on demand, so it runs no background service.`,
     "",
     `Site: ${DOWNLOAD_URL}`,
     `Provider: ${provider}. ${licenseLine}`,
@@ -140,19 +144,31 @@ function buildInstallPrompt({ asset, version, path, target, provider }) {
   ];
   let step = 0;
   const nextStep = (text) => lines.push(`Step ${++step}. ${text}`);
+  const hashCommand = isWindows
+    ? `Get-FileHash -Algorithm SHA256 -LiteralPath "${path}"`
+    : isMac
+      ? `shasum -a 256 "${path}"`
+      : `sha256sum "${path}"`;
   nextStep(
     `Tell me to check the file first. It must match the SHA-256 above; stop if it differs. Run this ${isWindows ? "in PowerShell" : "in my terminal"}:`,
   );
-  lines.push(
-    "```",
-    isWindows ? `Get-FileHash -Algorithm SHA256 -LiteralPath "${path}"` : `sha256sum "${path}"`,
-    "```",
-  );
+  lines.push("```", hashCommand, "```");
   if (isWindows) {
     nextStep(
       "Tell me to unblock and run the file once in PowerShell. It registers ShellBridge for this browser and starts no service. A SmartScreen or browser warning about an unsigned file is expected once the hash matches:",
     );
     lines.push("```", `Unblock-File -LiteralPath "${path}"`, `& "${path}"`, "```");
+  } else if (isMac) {
+    // The archive holds one universal binary, extracted next to the download. It is run from there once; install
+    // copies it into ~/.local/share/shellbridge, so the extracted file can be removed afterwards.
+    const folder = path.replace(/\/[^/]*$/, "");
+    const binary = `${folder}/shellbridge`;
+    nextStep(`Tell me to extract the archive next to the download. It holds one file, shellbridge:`);
+    lines.push("```", `tar -xzf "${path}" -C "${folder}" shellbridge`, "```");
+    nextStep(
+      `Tell me to run the extracted file once in my terminal. It registers ShellBridge for this browser and starts no service. Only if macOS refuses to run the file because it is not notarized, and only after the hash matched, tell me to clear its download flag with: xattr -d com.apple.quarantine "${binary}"`,
+    );
+    lines.push("```", `"${binary}" install`, "```");
   } else {
     nextStep(
       "Tell me to install the package with the command below (Debian, Ubuntu). On Fedora or RHEL, instead download the .rpm package from the Download section of the site and install it with `sudo rpm -i`:",
@@ -469,9 +485,7 @@ async function getDaemonFlow() {
   const manifest = await fetchManifest();
   const asset = pickAsset(manifest, target);
   if (!asset) {
-    status.textContent = target.os === "mac"
-      ? "No macOS build is published yet."
-      : `No ${target.os === "win" ? "Windows" : target.os} ${target.arch} build is published yet.`;
+    status.textContent = `No ${target.os === "win" ? "Windows" : target.os} ${target.arch} build is published yet.`;
     return;
   }
 

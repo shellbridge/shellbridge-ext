@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- | --- |
 | Windows | `ShellBridge.exe` | No installer. Double-click once to register the host under your user (HKCU). Not a service. Keep the exe in a folder you will not move. |
 | Linux | `.deb` (amd64, arm64), `.rpm`, or install script | Run `shellbridge install` after installing. |
-| macOS | Not published yet | |
+| macOS | `shellbridge_<version>_darwin_all.tar.gz` | One universal archive for Intel and Apple Silicon. Extract it, then run `shellbridge install` from Terminal (the extracted `shellbridge` file, not a service). |
 
 **Easiest path:** on a supported chat page, open the popup and click **Get daemon**. The popup:
 

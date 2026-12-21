@@ -29,7 +29,7 @@ What it does:
 
 Setup:
 
-1. Download ShellBridge from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe, or Linux .deb / .rpm) and run it once. It registers the host for your user account only, never as root or SYSTEM, and installs no service.
+1. Download ShellBridge from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe, macOS archive, or Linux .deb / .rpm) and run it once. On macOS, extract the archive and run `shellbridge install` from Terminal. It registers the host for your user account only, never as root or SYSTEM, and installs no service.
 2. Open the extension popup and click Test Connection.
 3. Open a supported provider page and use the panel to start a session.
 

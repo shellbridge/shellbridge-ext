@@ -20,6 +20,7 @@ const RELEASE = {
   tag: 'v0.3.1',
   files: [
     { platform: 'windows', name: 'ShellBridge.exe', size: 1, sha256: 'WIN_HASH' },
+    { platform: 'macos', name: 'shellbridge_0.3.1_darwin_all.tar.gz', size: 1, sha256: 'MAC_HASH' },
     { platform: 'linux', name: 'shellbridge_0.3.1_linux_amd64.deb', size: 1, sha256: 'AMD_HASH' },
     { platform: 'linux', name: 'shellbridge_0.3.1_linux_arm64.deb', size: 1, sha256: 'ARM_HASH' },
     { platform: 'linux', name: 'shellbridge-0.3.1-1.x86_64.rpm', size: 1, sha256: 'RPM_HASH' },
@@ -358,13 +359,15 @@ test('the header switch reflects and updates the ShellBridge ON/OFF label', asyn
   assert.equal(ids.get('status').textContent, 'ShellBridge enabled');
 });
 
-test('pickAsset chooses the Windows build, the Linux .deb for the CPU, and nothing for macOS or an unknown CPU', () => {
+test('pickAsset chooses the Windows build, the macOS archive, the Linux .deb for the CPU, and nothing for an unknown CPU', () => {
   const pickAsset = boot({ health: null }).popup('pickAsset');
   assert.equal(plain(pickAsset(RELEASE, { os: 'win', arch: 'amd64' })).name, 'ShellBridge.exe');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'mac', arch: 'arm64' })).name, 'shellbridge_0.3.1_darwin_all.tar.gz');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'mac', arch: 'amd64' })).name, 'shellbridge_0.3.1_darwin_all.tar.gz');
   assert.equal(plain(pickAsset(RELEASE, { os: 'linux', arch: 'amd64' })).name, 'shellbridge_0.3.1_linux_amd64.deb');
   assert.equal(plain(pickAsset(RELEASE, { os: 'linux', arch: 'arm64' })).name, 'shellbridge_0.3.1_linux_arm64.deb');
-  assert.equal(pickAsset(RELEASE, { os: 'mac', arch: 'arm64' }), null);
   assert.equal(pickAsset(RELEASE, { os: 'linux', arch: 'riscv64' }), null);
+  assert.equal(pickAsset({ ...RELEASE, files: RELEASE.files.filter((f) => f.platform !== 'macos') }, { os: 'mac', arch: 'arm64' }), null);
 });
 
 test('the browser CPU names map onto the release names', () => {
@@ -443,13 +446,28 @@ test('Get daemon still downloads on a page that is not a chat, and asks for a ch
   );
 });
 
-test('Get daemon on macOS downloads nothing, because no macOS build is published', async () => {
+test('Get daemon on macOS downloads the universal archive and puts the extract and install steps in the chat', async () => {
+  const sent = [];
   const downloads = [];
-  const ids = boot({ health: null, downloads, platformInfo: { os: 'mac', arch: 'arm64' } });
+  const path = '/Users/me/Downloads/shellbridge_0.3.1_darwin_all.tar.gz';
+  const ids = boot({
+    health: null, sent, downloads, platformInfo: { os: 'mac', arch: 'arm64' },
+    downloadPath: path, tabUrl: 'https://gemini.google.com/app',
+  });
   await settle();
   await ids.get('getDaemon').click();
-  assert.deepEqual(downloads, []);
-  assert.equal(ids.get('status').textContent, 'No macOS build is published yet.');
+  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}shellbridge_0.3.1_darwin_all.tar.gz`, conflictAction: 'uniquify', saveAs: false }]);
+  assert.equal(sent.length, 1);
+  const prompt = sent[0].prompt;
+  assert.match(prompt, /install ShellBridge on macOS/);
+  assert.ok(prompt.includes(path), 'the prompt names the downloaded archive');
+  assert.match(prompt, /SHA-256 published on the site is MAC_HASH/);
+  assert.ok(prompt.includes(`shasum -a 256 "${path}"`), 'the prompt checks the hash with shasum');
+  assert.ok(prompt.includes(`tar -xzf "${path}" -C "/Users/me/Downloads" shellbridge`), 'the prompt extracts the binary next to the download');
+  assert.ok(prompt.includes(`"/Users/me/Downloads/shellbridge" install`), 'the prompt runs the extracted binary to install');
+  assert.match(prompt, /Test Connection/);
+  assert.doesNotMatch(prompt, /sha256sum|dpkg|rpm|Get-FileHash|Unblock-File|sudo/);
+  assert.equal(ids.get('status').textContent, `Saved ${path}. The install steps are in the chat.`);
 });
 
 test('Get daemon reports a site that cannot serve the release list and downloads nothing', async () => {
