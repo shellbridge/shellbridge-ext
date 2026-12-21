@@ -153,10 +153,36 @@ test('resolveCorePrompt returns the stored prompt, or the default when none is u
   assert.equal(CORE.resolveCorePrompt(42), CORE.DEFAULT_CORE_PROMPT);
 });
 
+test('composePrompt fills section 9 of the core prompt with the trimmed user instructions', () => {
+  const composed = CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, '  Answer in French.\n');
+  assert.ok(composed.includes('## 9. User instructions\n\nAnswer in French.\n\nFor now, just'));
+  assert.doesNotMatch(composed, /\{user_instructions\}/);
+});
+
+test('composePrompt writes None. in section 9 when the instructions are blank or unusable', () => {
+  const none = CORE.DEFAULT_CORE_PROMPT.replace('{user_instructions}', 'None.');
+  assert.equal(CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, ''), none);
+  assert.equal(CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, '   \n'), none);
+  assert.equal(CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, undefined), none);
+  assert.equal(CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, 42), none);
+});
+
+test('composePrompt appends a section 9 to a custom core prompt that has no placeholder', () => {
+  assert.equal(
+    CORE.composePrompt('Custom <shell_call cwd=".">command here</shell_call>', 'Be brief.'),
+    'Custom <shell_call cwd=".">command here</shell_call>\n\n## 9. User instructions\n\nBe brief.',
+  );
+});
+
+test('userInstructionsMarkdown produces a Markdown backup of the trimmed instructions', () => {
+  assert.equal(CORE.userInstructionsMarkdown('  Answer in French.\n'), '## 9. User instructions\n\nAnswer in French.\n');
+});
+
 test('the default core prompt keeps the shell_call protocol section', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /^# ShellBridge/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call cwd="\."\>command here<\/shell_call>/);
-  assert.match(CORE.DEFAULT_CORE_PROMPT, /Await the user's instructions\.$/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /## 9\. User instructions\n\n\{user_instructions\}\n/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /await the user's instructions in one consice line\.$/);
 });
 
 test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {

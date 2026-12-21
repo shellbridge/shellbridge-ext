@@ -36,6 +36,7 @@ const REQUIRED_IDS = [
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
   'corePromptBody', 'toggleCorePrompt', 'corePromptText', 'saveCorePrompt', 'resetCorePrompt',
+  'userInstructionsBody', 'toggleUserInstructions', 'userInstructionsText', 'saveUserInstructions', 'exportUserInstructions',
   'whitelistBox', 'whitelistBody', 'toggleWhitelist', 'whitelistList', 'whitelistEmpty', 'whitelistPath', 'whitelistAdd',
 ];
 
@@ -99,13 +100,29 @@ function boot({
   health = null, sent = [], stored = {}, writes = [], whitelist = [], messages = [],
   platformInfo = { os: 'win', arch: 'x86-64' }, release = RELEASE, fetchStatus = 200,
   downloadOutcome = 'complete', downloadPath = WINDOWS_PATH, downloads = [], shown = [],
-  tabUrl = 'https://chatgpt.com/',
+  tabUrl = 'https://chatgpt.com/', exported = [],
 } = {}) {
   const ids = new Map(REQUIRED_IDS.map((id) => [id, element(id)]));
   let entries = whitelist;
+  // Export: each Blob the popup creates is recorded as { type, text } for the test to read.
+  class RecordingBlob {
+    constructor(parts, options = {}) {
+      this.type = options.type;
+      this.text = parts.join('');
+      exported.push(this);
+    }
+  }
+  class ExportableURL extends URL {
+    static createObjectURL() {
+      return 'blob:shellbridge-test';
+    }
+
+    static revokeObjectURL() {}
+  }
   const sandbox = {
     console,
-    URL,
+    Blob: RecordingBlob,
+    URL: ExportableURL,
     document: {
       getElementById: (id) => ids.get(id) ?? element(id),
       createElement: (tag) => Object.assign(element(''), { tagName: tag }),
@@ -567,6 +584,79 @@ test('the core prompt arrow toggles the editor and reports its state', async () 
   await arrow.click();
   assert.equal(ids.get('corePromptBody').hidden, false);
   assert.equal(arrow.attributes['aria-expanded'], 'true');
+});
+
+test('the user instructions arrow hides and shows the editor, collapsed by default', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  const arrow = ids.get('toggleUserInstructions');
+  assert.equal(ids.get('userInstructionsBody').hidden, true, 'collapsed by default');
+  assert.equal(arrow.attributes['aria-expanded'], 'false');
+  await arrow.click();
+  assert.equal(ids.get('userInstructionsBody').hidden, false);
+  assert.equal(arrow.attributes['aria-expanded'], 'true');
+  await arrow.click();
+  assert.equal(ids.get('userInstructionsBody').hidden, true);
+});
+
+test('the user instructions arrow leaves the core prompt arrow alone', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  await ids.get('toggleUserInstructions').click();
+  assert.equal(ids.get('corePromptBody').hidden, true);
+  assert.equal(ids.get('toggleCorePrompt').attributes['aria-expanded'], 'false');
+});
+
+test('the saved user instructions are shown in their editor, empty by default', async () => {
+  const empty = boot({ health: null });
+  await settle();
+  assert.equal(empty.get('userInstructionsText').value, '');
+  const saved = boot({ health: null, stored: { userInstructions: 'Answer in French.' } });
+  await settle();
+  assert.equal(saved.get('userInstructionsText').value, 'Answer in French.');
+});
+
+test('Save stores the user instructions under userInstructions and leaves the core prompt untouched', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes });
+  await settle();
+  ids.get('userInstructionsText').value = 'Answer in French.';
+  await ids.get('saveUserInstructions').click();
+  assert.deepEqual(writes, [{ op: 'set', values: { userInstructions: 'Answer in French.' } }]);
+  assert.equal(ids.get('status').textContent, 'User instructions saved');
+  assert.equal(ids.get('corePromptText').value, DEFAULT_CORE_PROMPT);
+});
+
+test('Export downloads the user instructions as a Markdown file', async () => {
+  const exported = [];
+  const ids = boot({ health: null, exported });
+  await settle();
+  ids.get('userInstructionsText').value = 'Answer in French.';
+  await ids.get('exportUserInstructions').click();
+  assert.equal(exported.length, 1);
+  assert.equal(exported[0].type, 'text/markdown');
+  assert.equal(exported[0].text, '## 9. User instructions\n\nAnswer in French.\n');
+  assert.equal(ids.get('status').textContent, 'User instructions exported');
+});
+
+test('Export with blank user instructions downloads nothing', async () => {
+  const exported = [];
+  const ids = boot({ health: null, exported });
+  await settle();
+  ids.get('userInstructionsText').value = '  ';
+  await ids.get('exportUserInstructions').click();
+  assert.deepEqual(exported, []);
+  assert.equal(ids.get('status').textContent, 'No user instructions to export');
+});
+
+test('Save with blank user instructions reports them cleared', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes, stored: { userInstructions: 'old' } });
+  await settle();
+  ids.get('userInstructionsText').value = '   ';
+  await ids.get('saveUserInstructions').click();
+  assert.deepEqual(writes, [{ op: 'set', values: { userInstructions: '   ' } }]);
+  assert.equal(ids.get('status').textContent, 'User instructions cleared');
 });
 
 test('the whitelist arrow hides and shows the paths, collapsed by default', async () => {

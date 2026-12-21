@@ -16,8 +16,11 @@
   const MAX_CONVERSATIONS = 20;
   const EXECUTED_KEY = 'executed';
   const CORE_PROMPT_KEY = 'corePrompt';
+  const USER_INSTRUCTIONS_KEY = 'userInstructions';
   // The first-turn prompt; the popup can replace it, see resolveCorePrompt.
   let corePrompt = protocol.DEFAULT_CORE_PROMPT;
+  // Added after the core prompt on the first turn, see composePrompt.
+  let userInstructions = '';
 
   // Take over from a live prior instance in this isolated world, then remove any
   // leftover host element (including a dead instance's notice) before mounting.
@@ -481,6 +484,9 @@
     if (changes[CORE_PROMPT_KEY]) {
       corePrompt = protocol.resolveCorePrompt(changes[CORE_PROMPT_KEY].newValue);
     }
+    if (changes[USER_INSTRUCTIONS_KEY]) {
+      userInstructions = changes[USER_INSTRUCTIONS_KEY].newValue;
+    }
     if (!changes.enabled) return;
     const nextEnabled = Boolean(changes.enabled.newValue);
     if (nextEnabled === state.enabled) return;
@@ -545,7 +551,7 @@
 
   shadow.getElementById('insert').addEventListener('click', async () => {
     try {
-      const sent = await sendFirstPrompt(corePrompt);
+      const sent = await sendFirstPrompt(protocol.composePrompt(corePrompt, userInstructions));
       setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
     } catch (error) {
       setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
@@ -558,7 +564,10 @@
       return;
     }
     if (message?.type === 'SEND_PROMPT') {
-      sendFirstPrompt(typeof message.prompt === 'string' ? message.prompt : corePrompt)
+      const prompt = typeof message.prompt === 'string'
+        ? message.prompt
+        : protocol.composePrompt(corePrompt, userInstructions);
+      sendFirstPrompt(prompt)
         .then((sent) => {
           setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
           sendResponse({ ok: sent.ok, error: sent.error, handedOff: sent.handedOff === true, url: sent.url });
@@ -586,7 +595,7 @@
 
     let initial;
     try {
-      initial = api.storage.local.get({ enabled: false, [EXECUTED_KEY]: {}, [CORE_PROMPT_KEY]: '' });
+      initial = api.storage.local.get({ enabled: false, [EXECUTED_KEY]: {}, [CORE_PROMPT_KEY]: '', [USER_INSTRUCTIONS_KEY]: '' });
     } catch {
       markDead();
       return;
@@ -597,6 +606,7 @@
         if (dead) return;
         state.enabled = Boolean(stored.enabled);
         corePrompt = protocol.resolveCorePrompt(stored[CORE_PROMPT_KEY]);
+        userInstructions = stored[USER_INSTRUCTIONS_KEY];
         const saved = stored[EXECUTED_KEY];
         executed = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
         updateIndicator();

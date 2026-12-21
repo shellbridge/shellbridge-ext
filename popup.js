@@ -22,6 +22,11 @@ const toggleCorePrompt = document.getElementById("toggleCorePrompt");
 const corePromptText = document.getElementById("corePromptText");
 const saveCorePrompt = document.getElementById("saveCorePrompt");
 const resetCorePrompt = document.getElementById("resetCorePrompt");
+const toggleUserInstructions = document.getElementById("toggleUserInstructions");
+const userInstructionsBody = document.getElementById("userInstructionsBody");
+const userInstructionsText = document.getElementById("userInstructionsText");
+const saveUserInstructions = document.getElementById("saveUserInstructions");
+const exportUserInstructions = document.getElementById("exportUserInstructions");
 const whitelistList = document.getElementById("whitelistList");
 const whitelistEmpty = document.getElementById("whitelistEmpty");
 const whitelistPath = document.getElementById("whitelistPath");
@@ -297,10 +302,12 @@ async function activateLicense() {
 api.storage.local.get({
   enabled: false,
   corePrompt: "",
+  userInstructions: "",
 }).then(async (state) => {
   isEnabled = Boolean(state.enabled);
   updateToggle();
   corePromptText.value = protocol.resolveCorePrompt(state.corePrompt);
+  userInstructionsText.value = typeof state.userInstructions === "string" ? state.userInstructions : "";
   licenseBox.hidden = await shouldHideLicense();
   refreshLicense().catch(() => showLicenseUnreachable());
   refreshWhitelist().catch(() => {});
@@ -334,6 +341,44 @@ resetCorePrompt.addEventListener("click", async () => {
   await api.storage.local.remove("corePrompt");
   corePromptText.value = protocol.DEFAULT_CORE_PROMPT;
   status.textContent = "Core prompt reset to the default";
+});
+
+function setUserInstructionsExpanded(expanded) {
+  userInstructionsBody.hidden = !expanded;
+  toggleUserInstructions.setAttribute("aria-expanded", String(expanded));
+}
+
+// Like the core prompt, the user instructions are only edited on demand, so the card starts collapsed.
+setUserInstructionsExpanded(false);
+
+toggleUserInstructions.addEventListener("click", () => {
+  setUserInstructionsExpanded(userInstructionsBody.hidden);
+});
+
+// Blank instructions are stored as none: the first prompt then carries only the core prompt.
+saveUserInstructions.addEventListener("click", async () => {
+  const text = userInstructionsText.value;
+  await api.storage.local.set({ userInstructions: text });
+  status.textContent = text.trim()
+    ? "User instructions saved"
+    : "User instructions cleared";
+});
+
+// Downloads the instructions as a Markdown backup, from the editor as it currently reads.
+exportUserInstructions.addEventListener("click", () => {
+  const text = userInstructionsText.value;
+  if (!text.trim()) {
+    status.textContent = "No user instructions to export";
+    return;
+  }
+  const blob = new Blob([protocol.userInstructionsMarkdown(text)], { type: "text/markdown" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "shellbridge-user-instructions.md";
+  link.click();
+  URL.revokeObjectURL(url);
+  status.textContent = "User instructions exported";
 });
 
 function setWhitelistExpanded(expanded) {

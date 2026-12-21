@@ -147,6 +147,10 @@ Keep the report factual, structured, and easy to scan. Use compact tables or cod
 - When the task is clear, proceed autonomously within the execution and safety boundaries above.
 - When ShellBridge is unavailable or does not return a result, clearly state the limitation rather than pretending to have executed commands.
 
+## 9. User instructions
+
+{user_instructions}
+
 For now, just cknowledge your role and await the user's instructions in one consice line.`;
 
   // Returns the first complete call in `text`, or null. Tolerates attribute
@@ -224,6 +228,28 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return typeof stored === 'string' && stored.trim() ? stored : DEFAULT_CORE_PROMPT;
   }
 
+  // The user's instructions fill section 9 of the core prompt, where the
+  // {user_instructions} placeholder stands. Blank instructions read "None.".
+  // A custom core prompt without the placeholder gets a section 9 appended.
+  const USER_INSTRUCTIONS_PLACEHOLDER = '{user_instructions}';
+  const USER_INSTRUCTIONS_NONE = 'None.';
+  const USER_INSTRUCTIONS_HEADING = '## 9. User instructions';
+
+  function composePrompt(corePrompt, instructions) {
+    const extra = typeof instructions === 'string' ? instructions.trim() : '';
+    const text = extra || USER_INSTRUCTIONS_NONE;
+    if (corePrompt.includes(USER_INSTRUCTIONS_PLACEHOLDER)) {
+      return corePrompt.split(USER_INSTRUCTIONS_PLACEHOLDER).join(text);
+    }
+    return `${corePrompt}\n\n${USER_INSTRUCTIONS_HEADING}\n\n${text}`;
+  }
+
+  // The backup file the popup exports: the instructions as a Markdown document.
+  function userInstructionsMarkdown(instructions) {
+    const text = typeof instructions === 'string' ? instructions.trim() : '';
+    return `${USER_INSTRUCTIONS_HEADING}\n\n${text}\n`;
+  }
+
   // Persistent whitelist entries: { path, addedAt, lastUsedAt } in epoch ms.
   // Entries unused for longer than WHITELIST_MAX_AGE_MS are dropped on prune.
   const WHITELIST_MAX_AGE_MS = 15 * 24 * 60 * 60 * 1000;
@@ -268,6 +294,8 @@ For now, just cknowledge your role and await the user's instructions in one cons
     environmentBlock,
     appendEnvironment,
     resolveCorePrompt,
+    composePrompt,
+    userInstructionsMarkdown,
     pruneWhitelist,
     touchWhitelist,
     addWhitelist,

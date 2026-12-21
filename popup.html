@@ -96,6 +96,12 @@
         text-transform: uppercase;
         color: var(--grey);
       }
+      .subsection + .subsection {
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
+      }
+      .subsection > .card-title { margin-bottom: 8px; }
       .collapse-btn {
         display: inline-flex;
         align-items: center;
@@ -291,19 +297,40 @@
       </div>
     </section>
 
-    <section class="card" id="corePromptBox">
+    <section class="card" id="promptsBox">
       <div class="card-title">
-        <span>Core prompt</span>
-        <button id="toggleCorePrompt" class="collapse-btn" type="button" aria-expanded="false" aria-controls="corePromptBody" title="Show or hide the core prompt">
-          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
+        <span>Prompts</span>
       </div>
-      <div id="corePromptBody" hidden>
-        <p class="hint gap">The first prompt the panel's <strong>Send Core Prompt</strong> button sends. Keep the <code>&lt;shell_call&gt;</code> protocol section, or ShellBridge cannot run commands from the chat.</p>
-        <textarea id="corePromptText" rows="10" spellcheck="false"></textarea>
-        <div class="row">
-          <button id="saveCorePrompt" class="primary" type="button">Save</button>
-          <button id="resetCorePrompt" class="secondary" type="button">Reset to default</button>
+      <div class="subsection" id="corePromptBox">
+        <div class="card-title">
+          <span>Core prompt</span>
+          <button id="toggleCorePrompt" class="collapse-btn" type="button" aria-expanded="false" aria-controls="corePromptBody" title="Show or hide the core prompt">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+        <div id="corePromptBody" hidden>
+          <p class="hint gap">The first prompt the panel's <strong>Send Core Prompt</strong> button sends. Keep the <code>&lt;shell_call&gt;</code> protocol section, or ShellBridge cannot run commands from the chat.</p>
+          <textarea id="corePromptText" rows="10" spellcheck="false"></textarea>
+          <div class="row">
+            <button id="saveCorePrompt" class="primary" type="button">Save</button>
+            <button id="resetCorePrompt" class="secondary" type="button">Reset to default</button>
+          </div>
+        </div>
+      </div>
+      <div class="subsection" id="userInstructionsBox">
+        <div class="card-title">
+          <span>User instructions</span>
+          <button id="toggleUserInstructions" class="collapse-btn" type="button" aria-expanded="false" aria-controls="userInstructionsBody" title="Show or hide the user instructions">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+        <div id="userInstructionsBody" hidden>
+          <p class="hint gap">Filled into section 9 of the core prompt, where <code>{user_instructions}</code> stands, in every first prompt. Leave empty to send <code>None.</code></p>
+          <textarea id="userInstructionsText" rows="6" spellcheck="false"></textarea>
+          <div class="row">
+            <button id="saveUserInstructions" class="primary" type="button">Save</button>
+            <button id="exportUserInstructions" class="secondary" type="button">Export .md</button>
+          </div>
         </div>
       </div>
     </section>
