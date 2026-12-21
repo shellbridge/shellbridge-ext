@@ -9,6 +9,16 @@
 
 ---
 
+## Demo
+
+[![ShellBridge demo: a chat with Gemini writes a file on the local machine](images/demo-poster.jpg)](https://shellbridge.dpax.fr/#demo)
+
+A two-minute walkthrough with Gemini, from the first prompt to a file written on the machine,
+with every command approved from the panel. Click the image, or watch it on
+[shellbridge.dpax.fr](https://shellbridge.dpax.fr/#demo).
+
+---
+
 ## How it works
 
 ```mermaid

@@ -16,6 +16,7 @@ Tests cover the protocol parser, signatures, and provider adapter configs.
 | --- | --- |
 | `adapters/` | Provider selectors and shared logic |
 | `icons/` | Generated extension icons |
+| `images/` | README demo poster |
 | `publish/` | Packaging, icon generation, store builds |
 | `tests/` | Node built-in test runner suites |
 
