@@ -2,9 +2,43 @@
 // returns promises in Firefox. Chrome has shipped browser.* with promises since 148.
 const api = globalThis.browser ?? globalThis.chrome;
 
+// Chrome runs this as a classic service worker and loads the shared helpers here. Firefox's event page
+// loads adapters/protocol.js before this file (see publish/publish.sh), so there is nothing to import.
+if (typeof importScripts === 'function') importScripts('adapters/protocol.js');
+const protocol = globalThis.ShellBridgeProtocol;
+
 const DEFAULTS = {
   enabled: false,
 };
+
+// Persistent whitelist: storage.local key `whitelist`, entries { path, addedAt, lastUsedAt }. This copy is
+// what EXEC_SHELL reads synchronously and every change is written back. A request that arrives before the
+// first load finishes just asks for approval, so the race fails closed.
+const WHITELIST_KEY = 'whitelist';
+let whitelist = [];
+const whitelistLoaded = api.storage.local
+  .get({ [WHITELIST_KEY]: [] })
+  .then((stored) => {
+    const raw = stored[WHITELIST_KEY];
+    whitelist = protocol.pruneWhitelist(raw, Date.now());
+    if (!Array.isArray(raw) || raw.length !== whitelist.length) persistWhitelist();
+  })
+  .catch(() => {});
+
+function persistWhitelist() {
+  api.storage.local.set({ [WHITELIST_KEY]: whitelist }).catch(() => {});
+}
+
+function setWhitelist(next) {
+  whitelist = next;
+  persistWhitelist();
+}
+
+// Drops entries unused for longer than the retention window; storage is written only when something went.
+function pruneWhitelistNow() {
+  const kept = protocol.pruneWhitelist(whitelist, Date.now());
+  if (kept.length !== whitelist.length) setWhitelist(kept);
+}
 
 // The ShellBridge host is a native messaging application: the browser starts it on connectNative and
 // talks to it over stdin/stdout. Its name must match the manifest written by `shellbridge install`.
@@ -203,6 +237,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const reply = await requestHost('HEALTH');
         sendResponse(hostResult(reply, (health) => ({ ok: true, health })));
       } else if (message.type === 'EXEC_SHELL') {
+        pruneWhitelistNow();
         const reply = await requestHost('EXEC', {
           cmd: message.cmd,
           cwd: message.cwd || '.',
@@ -210,8 +245,35 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           approval_id: message.approval_id,
           conversation_id: message.conversation_id || '',
           whitelist_cwd: message.whitelist_cwd === true,
+          whitelist_paths: whitelist.map((entry) => entry.path),
         });
+        if (reply?.status === 200) {
+          // The daemon names the stored path that covered this cwd; an older daemon never sends it.
+          const hit = reply.body?.whitelist_hit;
+          if (typeof hit === 'string' && hit) setWhitelist(protocol.touchWhitelist(whitelist, hit, Date.now()));
+          // The user approved and chose to whitelist this path: remember the daemon's resolved cwd.
+          if (message.whitelist_cwd === true && protocol.isAbsolutePath(message.resolved_cwd)) {
+            setWhitelist(protocol.addWhitelist(whitelist, message.resolved_cwd, Date.now()));
+          }
+        }
         sendResponse(hostResult(reply, (result) => ({ ok: true, result })));
+      } else if (message.type === 'WHITELIST_LIST') {
+        await whitelistLoaded;
+        pruneWhitelistNow();
+        sendResponse({ ok: true, whitelist });
+      } else if (message.type === 'WHITELIST_ADD') {
+        await whitelistLoaded;
+        const path = String(message.path || '').trim();
+        if (!protocol.isAbsolutePath(path)) {
+          sendResponse({ ok: false, error: 'Enter an absolute path, such as C:\\Projects or /home/me/projects' });
+        } else {
+          setWhitelist(protocol.addWhitelist(whitelist, path, Date.now()));
+          sendResponse({ ok: true, whitelist });
+        }
+      } else if (message.type === 'WHITELIST_REMOVE') {
+        await whitelistLoaded;
+        setWhitelist(protocol.removeWhitelist(whitelist, String(message.path || '')));
+        sendResponse({ ok: true, whitelist });
       } else if (message.type === 'ACTIVATE_LICENSE') {
         const reply = await requestHost('LICENSE', { key: String(message.key || '').trim() });
         sendResponse(hostResult(reply, (body) => ({ ok: true, license: body.license })));

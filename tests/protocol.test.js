@@ -141,3 +141,86 @@ test('protocol.js publishes on window when window and globalThis differ', () => 
   assert.equal(typeof windowScope.ShellBridgeProtocol, 'object');
   assert.equal(globalScope.ShellBridgeProtocol, undefined);
 });
+
+const CORE = require('../adapters/protocol.js');
+const DAY = 24 * 60 * 60 * 1000;
+
+test('resolveCorePrompt returns the stored prompt, or the default when none is usable', () => {
+  assert.equal(CORE.resolveCorePrompt('custom <shell_call cwd=".">x</shell_call>'), 'custom <shell_call cwd=".">x</shell_call>');
+  assert.equal(CORE.resolveCorePrompt(undefined), CORE.DEFAULT_CORE_PROMPT);
+  assert.equal(CORE.resolveCorePrompt(''), CORE.DEFAULT_CORE_PROMPT);
+  assert.equal(CORE.resolveCorePrompt('   '), CORE.DEFAULT_CORE_PROMPT);
+  assert.equal(CORE.resolveCorePrompt(42), CORE.DEFAULT_CORE_PROMPT);
+});
+
+test('the default core prompt keeps the shell_call protocol section', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /^# ShellBridge/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call cwd="\."\>command here<\/shell_call>/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Await the user's instructions\.$/);
+});
+
+test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {
+  const now = 1_000 * DAY;
+  const list = [
+    { path: '/kept', addedAt: 0, lastUsedAt: now - 14 * DAY },
+    { path: '/dropped', addedAt: 0, lastUsedAt: now - 16 * DAY },
+  ];
+  assert.deepEqual(CORE.pruneWhitelist(list, now).map((e) => e.path), ['/kept']);
+  assert.equal(CORE.WHITELIST_MAX_AGE_MS, 15 * DAY);
+});
+
+test('pruneWhitelist keeps an entry at exactly the retention limit and drops one a millisecond past it', () => {
+  const now = 1_000 * DAY;
+  const list = [
+    { path: '/edge', addedAt: 0, lastUsedAt: now - 15 * DAY },
+    { path: '/past', addedAt: 0, lastUsedAt: now - 15 * DAY - 1 },
+  ];
+  assert.deepEqual(CORE.pruneWhitelist(list, now).map((e) => e.path), ['/edge']);
+});
+
+test('pruneWhitelist tolerates a missing or corrupt stored value', () => {
+  const now = Date.now();
+  assert.deepEqual(CORE.pruneWhitelist(undefined, now), []);
+  assert.deepEqual(CORE.pruneWhitelist('nope', now), []);
+  assert.deepEqual(
+    CORE.pruneWhitelist([null, { path: '', lastUsedAt: now }, { path: '/x', lastUsedAt: 'soon' }, { path: '/ok', lastUsedAt: now }], now).map((e) => e.path),
+    ['/ok'],
+  );
+});
+
+test('touchWhitelist refreshes only the matching path', () => {
+  const list = [
+    { path: '/a', addedAt: 1, lastUsedAt: 1 },
+    { path: '/b', addedAt: 2, lastUsedAt: 2 },
+  ];
+  assert.deepEqual(CORE.touchWhitelist(list, '/b', 99), [
+    { path: '/a', addedAt: 1, lastUsedAt: 1 },
+    { path: '/b', addedAt: 2, lastUsedAt: 99 },
+  ]);
+});
+
+test('addWhitelist appends a new path and only refreshes an existing one', () => {
+  const added = CORE.addWhitelist([], '/a', 5);
+  assert.deepEqual(added, [{ path: '/a', addedAt: 5, lastUsedAt: 5 }]);
+  const again = CORE.addWhitelist(added, '/a', 9);
+  assert.deepEqual(again, [{ path: '/a', addedAt: 5, lastUsedAt: 9 }]);
+});
+
+test('removeWhitelist drops the named path only', () => {
+  const list = [
+    { path: '/a', addedAt: 1, lastUsedAt: 1 },
+    { path: '/b', addedAt: 1, lastUsedAt: 1 },
+  ];
+  assert.deepEqual(CORE.removeWhitelist(list, '/a').map((e) => e.path), ['/b']);
+});
+
+test('isAbsolutePath accepts POSIX, drive-letter and UNC paths only', () => {
+  assert.equal(CORE.isAbsolutePath('/home/me'), true);
+  assert.equal(CORE.isAbsolutePath('C:\\Projects'), true);
+  assert.equal(CORE.isAbsolutePath('d:/work'), true);
+  assert.equal(CORE.isAbsolutePath('\\\\server\\share'), true);
+  assert.equal(CORE.isAbsolutePath('relative/dir'), false);
+  assert.equal(CORE.isAbsolutePath('.'), false);
+  assert.equal(CORE.isAbsolutePath(''), false);
+  assert.equal(CORE.isAbsolutePath(undefined), false);
+});

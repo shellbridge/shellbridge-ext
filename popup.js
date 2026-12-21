@@ -18,6 +18,18 @@ const toggleLicense = document.getElementById("toggleLicense");
 const installBox = document.getElementById("installBox");
 const connectionBody = document.getElementById("connectionBody");
 const toggleConnection = document.getElementById("toggleConnection");
+const corePromptBody = document.getElementById("corePromptBody");
+const toggleCorePrompt = document.getElementById("toggleCorePrompt");
+const corePromptText = document.getElementById("corePromptText");
+const saveCorePrompt = document.getElementById("saveCorePrompt");
+const resetCorePrompt = document.getElementById("resetCorePrompt");
+const whitelistList = document.getElementById("whitelistList");
+const whitelistEmpty = document.getElementById("whitelistEmpty");
+const whitelistPath = document.getElementById("whitelistPath");
+const whitelistAdd = document.getElementById("whitelistAdd");
+// Shared helpers (resolveCorePrompt, whitelist age, defaults) come from adapters/protocol.js, loaded before this file.
+const protocol = globalThis.ShellBridgeProtocol;
+const DAY_MS = 24 * 60 * 60 * 1000;
 // Placeholder: replace with the real purchase page before release.
 const BUY_URL = "https://buy.polar.sh/polar_cl_G5WwkWQMRf5HWQEvvRTe30yn4V5dMCl2ulh912q64hs";
 const DOWNLOAD_URL = "https://shellbridge.dpax.fr/#download";
@@ -211,12 +223,107 @@ async function activateLicense() {
 api.storage.local.get({
   enabled: false,
   platform: "windows",
+  corePrompt: "",
 }).then(async (state) => {
   isEnabled = Boolean(state.enabled);
   updateToggle();
   platform.value = state.platform || "windows";
+  corePromptText.value = protocol.resolveCorePrompt(state.corePrompt);
   licenseBox.hidden = await shouldHideLicense();
   refreshLicense().catch(() => showLicenseUnreachable());
+  refreshWhitelist().catch(() => {});
+});
+
+function setCorePromptExpanded(expanded) {
+  corePromptBody.hidden = !expanded;
+  toggleCorePrompt.setAttribute("aria-expanded", String(expanded));
+}
+
+// The prompt is only needed on demand, so the card starts collapsed whatever the markup says.
+setCorePromptExpanded(false);
+
+toggleCorePrompt.addEventListener("click", () => {
+  setCorePromptExpanded(corePromptBody.hidden);
+});
+
+saveCorePrompt.addEventListener("click", async () => {
+  const text = corePromptText.value;
+  if (!text.trim()) {
+    status.textContent = "The core prompt cannot be empty. Use Reset to default instead.";
+    return;
+  }
+  await api.storage.local.set({ corePrompt: text });
+  status.textContent = text.includes("<shell_call")
+    ? "Core prompt saved"
+    : "Core prompt saved, but it has no <shell_call> section: ShellBridge cannot run commands from it";
+});
+
+resetCorePrompt.addEventListener("click", async () => {
+  await api.storage.local.remove("corePrompt");
+  corePromptText.value = protocol.DEFAULT_CORE_PROMPT;
+  status.textContent = "Core prompt reset to the default";
+});
+
+// "today", "1 day ago", "N days ago" for the last time a whitelisted path ran a command.
+function describeAge(at, now = Date.now()) {
+  const days = Math.floor((now - at) / DAY_MS);
+  if (days <= 0) return "today";
+  return days === 1 ? "1 day ago" : `${days} days ago`;
+}
+
+function whitelistRow(entry) {
+  const row = document.createElement("li");
+  row.className = "path-row";
+  const text = document.createElement("div");
+  const path = document.createElement("div");
+  path.className = "path-text";
+  path.textContent = entry.path;
+  const meta = document.createElement("div");
+  meta.className = "path-meta";
+  meta.textContent = `Last used ${describeAge(entry.lastUsedAt)}`;
+  text.append(path, meta);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "secondary";
+  remove.textContent = "Remove";
+  remove.addEventListener("click", async () => {
+    const response = await api.runtime.sendMessage({ type: "WHITELIST_REMOVE", path: entry.path });
+    if (response?.ok) {
+      renderWhitelist(response.whitelist);
+      status.textContent = "Path removed from the whitelist";
+    } else {
+      status.textContent = `Error: ${response?.error || "unknown error"}`;
+    }
+  });
+  row.append(text, remove);
+  return row;
+}
+
+function renderWhitelist(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  whitelistList.replaceChildren(...list.map(whitelistRow));
+  whitelistEmpty.hidden = list.length > 0;
+}
+
+async function refreshWhitelist() {
+  const response = await api.runtime.sendMessage({ type: "WHITELIST_LIST" });
+  renderWhitelist(response?.ok ? response.whitelist : []);
+}
+
+whitelistAdd.addEventListener("click", async () => {
+  const path = whitelistPath.value.trim();
+  if (!path) {
+    status.textContent = "Enter a path first";
+    return;
+  }
+  const response = await api.runtime.sendMessage({ type: "WHITELIST_ADD", path });
+  if (response?.ok) {
+    whitelistPath.value = "";
+    renderWhitelist(response.whitelist);
+    status.textContent = "Path whitelisted";
+  } else {
+    status.textContent = `Error: ${response?.error || "unknown error"}`;
+  }
 });
 
 document.getElementById("activateLicense").addEventListener("click", () => {

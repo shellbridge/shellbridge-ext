@@ -4,8 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+// Objects created inside the vm context have another realm's prototypes; JSON gives plain values that
+// deepStrictEqual compares by content.
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
 const POPUP_HTML = fs.readFileSync(path.join(__dirname, '..', 'popup.html'), 'utf8');
 const POPUP_JS = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
+// popup.html loads this before popup.js; it provides the default core prompt and resolver.
+const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
 
 // Every element the popup asks for, and the ids popup.html must therefore carry. popup.js is a module
 // that runs on load, so these are checked against the real markup before it is executed.
@@ -13,10 +19,17 @@ const REQUIRED_IDS = [
   'toggle', 'toggleLabel', 'test', 'platform', 'sendInstallPrompt', 'status',
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
+  'corePromptBody', 'toggleCorePrompt', 'corePromptText', 'saveCorePrompt', 'resetCorePrompt',
+  'whitelistList', 'whitelistEmpty', 'whitelistPath', 'whitelistAdd',
 ];
 
 function htmlIds(html) {
   return new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+}
+
+// Concatenated text of a node and everything under it, for asserting on rendered rows.
+function textOf(node) {
+  return [node.textContent, ...node.children.map(textOf)].filter(Boolean).join(' ');
 }
 
 function element(id) {
@@ -28,9 +41,17 @@ function element(id) {
     hidden: false,
     className: '',
     href: '',
+    type: '',
+    children: [],
     listeners: {},
     focusCount: 0,
     attributes: {},
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
     setAttribute(name, value) {
       this.attributes[name] = value;
     },
@@ -53,16 +74,30 @@ function element(id) {
 }
 
 // A health reply the fake daemon will return; null means "daemon down".
-function boot({ health = null, sent = [] } = {}) {
+// `stored` is what storage.local holds; `writes` records every set/remove; `whitelist` is what the
+// background script reports for WHITELIST_LIST and returns after an add or remove.
+function boot({ health = null, sent = [], stored = {}, writes = [], whitelist = [], messages = [] } = {}) {
   const ids = new Map(REQUIRED_IDS.map((id) => [id, element(id)]));
+  let entries = whitelist;
   const sandbox = {
     console,
     URL,
     document: {
       getElementById: (id) => ids.get(id) ?? element(id),
+      createElement: (tag) => Object.assign(element(''), { tagName: tag }),
     },
     chrome: {
-      storage: { local: { get: async () => ({ enabled: false, platform: 'windows' }), set: async () => {} } },
+      storage: {
+        local: {
+          get: async () => ({ enabled: false, platform: 'windows', ...stored }),
+          set: async (values) => {
+            writes.push(plain({ op: 'set', values }));
+          },
+          remove: async (key) => {
+            writes.push(plain({ op: 'remove', key }));
+          },
+        },
+      },
       tabs: {
         query: async () => [{ id: 1, url: 'https://chatgpt.com/' }],
         sendMessage: async (tabId, message) => {
@@ -80,6 +115,17 @@ function boot({ health = null, sent = [] } = {}) {
               ? { ok: true, license: { valid: true, plan: 'pro', exp: 0 } }
               : { ok: false, error: 'invalid key' };
           }
+          messages.push(plain(message));
+          if (message.type === 'WHITELIST_LIST') return { ok: true, whitelist: entries };
+          if (message.type === 'WHITELIST_ADD') {
+            if (!message.path.startsWith('/')) return { ok: false, error: 'Enter an absolute path' };
+            entries = [...entries, { path: message.path, addedAt: 0, lastUsedAt: 0 }];
+            return { ok: true, whitelist: entries };
+          }
+          if (message.type === 'WHITELIST_REMOVE') {
+            entries = entries.filter((entry) => entry.path !== message.path);
+            return { ok: true, whitelist: entries };
+          }
           return { ok: true };
         },
       },
@@ -87,6 +133,7 @@ function boot({ health = null, sent = [] } = {}) {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(POPUP_JS, sandbox);
   return ids;
 }
@@ -316,4 +363,125 @@ test('the Linux install prompt uses the site package and no pinned version', asy
   assert.match(prompt, /shellbridge install/);
   assert.match(prompt, /Download section/);
   assert.doesNotMatch(prompt, /0\.0\.3|token|curl/);
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const { DEFAULT_CORE_PROMPT } = require('../adapters/protocol.js');
+
+test('the core prompt shows the shipped default until the user saves one', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  assert.equal(ids.get('corePromptText').value, DEFAULT_CORE_PROMPT);
+  assert.match(DEFAULT_CORE_PROMPT, /<shell_call cwd="\."/);
+});
+
+test('a saved core prompt is shown in the editor', async () => {
+  const ids = boot({ health: null, stored: { corePrompt: 'My prompt <shell_call cwd=".">x</shell_call>' } });
+  await settle();
+  assert.equal(ids.get('corePromptText').value, 'My prompt <shell_call cwd=".">x</shell_call>');
+});
+
+test('Save stores the edited prompt under corePrompt', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes });
+  await settle();
+  ids.get('corePromptText').value = 'Edited <shell_call cwd=".">command here</shell_call>';
+  await ids.get('saveCorePrompt').click();
+  assert.deepEqual(writes, [{ op: 'set', values: { corePrompt: 'Edited <shell_call cwd=".">command here</shell_call>' } }]);
+  assert.equal(ids.get('status').textContent, 'Core prompt saved');
+});
+
+test('Save refuses an empty prompt and writes nothing', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes });
+  await settle();
+  ids.get('corePromptText').value = '   ';
+  await ids.get('saveCorePrompt').click();
+  assert.deepEqual(writes, []);
+  assert.match(ids.get('status').textContent, /cannot be empty/);
+});
+
+test('Save warns when the prompt drops the shell_call protocol section', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes });
+  await settle();
+  ids.get('corePromptText').value = 'Just be helpful.';
+  await ids.get('saveCorePrompt').click();
+  assert.equal(writes.length, 1, 'the edit is still saved');
+  assert.match(ids.get('status').textContent, /no <shell_call> section/);
+});
+
+test('Reset to default removes the stored prompt and restores the default text', async () => {
+  const writes = [];
+  const ids = boot({ health: null, writes, stored: { corePrompt: 'custom' } });
+  await settle();
+  assert.equal(ids.get('corePromptText').value, 'custom');
+  await ids.get('resetCorePrompt').click();
+  assert.deepEqual(writes, [{ op: 'remove', key: 'corePrompt' }]);
+  assert.equal(ids.get('corePromptText').value, DEFAULT_CORE_PROMPT);
+});
+
+test('the core prompt arrow toggles the editor and reports its state', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  const arrow = ids.get('toggleCorePrompt');
+  assert.equal(ids.get('corePromptBody').hidden, true, 'collapsed by default');
+  await arrow.click();
+  assert.equal(ids.get('corePromptBody').hidden, false);
+  assert.equal(arrow.attributes['aria-expanded'], 'true');
+});
+
+test('the whitelist card lists each path with its last use and the retention note', async () => {
+  const now = Date.now();
+  const whitelist = [
+    { path: '/home/me/projects', addedAt: now, lastUsedAt: now - 3 * DAY_MS },
+    { path: '/home/me/notes', addedAt: now, lastUsedAt: now },
+  ];
+  const ids = boot({ health: null, whitelist });
+  await settle();
+  const rows = ids.get('whitelistList').children;
+  assert.equal(rows.length, 2);
+  assert.match(textOf(rows[0]), /\/home\/me\/projects Last used 3 days ago/);
+  assert.match(textOf(rows[1]), /\/home\/me\/notes Last used today/);
+  assert.equal(ids.get('whitelistEmpty').hidden, true);
+});
+
+test('an empty whitelist shows the hint instead of rows', async () => {
+  const ids = boot({ health: null, whitelist: [] });
+  await settle();
+  assert.equal(ids.get('whitelistList').children.length, 0);
+  assert.equal(ids.get('whitelistEmpty').hidden, false);
+});
+
+test('Remove on a whitelisted path asks the background script to drop it', async () => {
+  const messages = [];
+  const now = Date.now();
+  const ids = boot({ health: null, messages, whitelist: [{ path: '/home/me/a', addedAt: now, lastUsedAt: now }] });
+  await settle();
+  const remove = ids.get('whitelistList').children[0].children[1];
+  await remove.click();
+  assert.deepEqual(messages.at(-1), { type: 'WHITELIST_REMOVE', path: '/home/me/a' });
+  assert.equal(ids.get('whitelistList').children.length, 0);
+  assert.equal(ids.get('whitelistEmpty').hidden, false);
+});
+
+test('Add whitelists a typed path and clears the input', async () => {
+  const messages = [];
+  const ids = boot({ health: null, messages });
+  await settle();
+  ids.get('whitelistPath').value = '  /home/me/new  ';
+  await ids.get('whitelistAdd').click();
+  assert.deepEqual(messages.at(-1), { type: 'WHITELIST_ADD', path: '/home/me/new' });
+  assert.equal(ids.get('whitelistPath').value, '');
+  assert.equal(ids.get('whitelistList').children.length, 1);
+  assert.equal(ids.get('status').textContent, 'Path whitelisted');
+});
+
+test('Add reports a rejected path and keeps the typed text', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  ids.get('whitelistPath').value = 'relative/dir';
+  await ids.get('whitelistAdd').click();
+  assert.equal(ids.get('whitelistPath').value, 'relative/dir');
+  assert.match(ids.get('status').textContent, /Error: Enter an absolute path/);
 });

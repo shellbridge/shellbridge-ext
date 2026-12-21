@@ -151,7 +151,8 @@ if (!m.background || !m.background.service_worker) {
   console.error('adapt_manifest_for_firefox: expected a background.service_worker');
   process.exit(1);
 }
-m.background = { scripts: [m.background.service_worker] };
+// protocol.js carries the shared helpers that background.js reads from globalThis; it must run first.
+m.background = { scripts: ['adapters/protocol.js', m.background.service_worker] };
 
 m.browser_specific_settings = {
   gecko: {
@@ -198,28 +199,13 @@ for (const ref of refs) {
   if (!fs.existsSync(path.join(dir, ref))) fail(`manifest references missing file: ${ref}`);
 }
 
-// Every shipped .js must at least parse. popup.js and background.js may use ESM; classic
-// scripts must not use import/export.
+// Every shipped .js must at least parse as a classic script.
 const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
   const p = path.join(d, e.name);
   return e.isDirectory() ? walk(p) : (e.name.endsWith('.js') ? [p] : []);
 });
-// Syntax-check each script the way the target engine will load it: module scripts are parsed as
-// ESM by a child node (vm.SourceTextModule needs an experimental flag), classic ones via vm.
-const isModule = (file) =>
-  manifest.background?.type === 'module' &&
-  file === path.join(dir, manifest.background.service_worker);
-
 for (const file of walk(dir)) {
   const source = fs.readFileSync(file, 'utf8');
-  if (isModule(file)) {
-    const tmp = path.join(os.tmpdir(), `shellbridge-check-${process.pid}.mjs`);
-    fs.writeFileSync(tmp, source);
-    const run = spawnSync(process.execPath, ['--check', tmp], { encoding: 'utf8' });
-    fs.unlinkSync(tmp);
-    if (run.status !== 0) fail(`${path.relative(dir, file)}: ${run.stderr.trim()}`);
-    continue;
-  }
   try {
     new vm.Script(source, { filename: file });
   } catch (error) {

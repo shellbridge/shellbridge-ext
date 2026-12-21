@@ -5,6 +5,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const BACKGROUND_JS = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
+// Firefox loads protocol.js as a background script before background.js; Chrome's importScripts does the same job.
+const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Objects created inside the vm context have another realm's prototypes, so deepStrictEqual would reject
 // them; copying through JSON gives plain objects that compare by value.
@@ -37,11 +40,17 @@ function fakePort(name) {
   return port;
 }
 
-function boot() {
+// `stored` is the contents of storage.local; `writes` records every set call.
+function boot({ stored = {}, writes = [] } = {}) {
   const ports = [];
   const timers = [];
   let platformInfoCalls = 0;
   let onMessage = null;
+  const readStored = async (defaults) => {
+    const out = {};
+    for (const key of Object.keys(defaults)) out[key] = key in stored ? stored[key] : defaults[key];
+    return out;
+  };
   const sandbox = {
     console,
     URL,
@@ -65,17 +74,26 @@ function boot() {
           return port;
         },
       },
-      storage: { local: { get: async () => ({}), set: async () => {} } },
+      storage: {
+        local: {
+          get: readStored,
+          set: async (values) => {
+            writes.push(plain(values));
+            Object.assign(stored, plain(values));
+          },
+        },
+      },
       tabs: { get: async () => null, query: async () => [], sendMessage: async () => ({}) },
       scripting: { executeScript: async () => {} },
     },
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(BACKGROUND_JS, sandbox);
   // Returns the response promise; the listener answers through sendResponse.
   const send = (message) => new Promise((resolve) => onMessage(message, {}, (response) => resolve(plain(response))));
-  return { ports, send, timers, platformInfoCalls: () => platformInfoCalls };
+  return { ports, send, timers, platformInfoCalls: () => platformInfoCalls, stored, writes };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -134,7 +152,161 @@ test('EXEC_SHELL sends the command fields the host expects', async () => {
     approval_id: 'a1',
     conversation_id: 'c1',
     whitelist_cwd: true,
+    whitelist_paths: [],
   });
+});
+
+test('the EXEC frame carries the stored whitelist paths', async () => {
+  const now = Date.now();
+  const { ports, send } = boot({
+    stored: { whitelist: [{ path: '/home/me/a', addedAt: now, lastUsedAt: now }] },
+  });
+  await settle();
+  send({ type: 'EXEC_SHELL', cmd: 'ls', cwd: '/home/me/a/src' });
+  assert.deepEqual(ports[0].sent[0].whitelist_paths, ['/home/me/a']);
+});
+
+test('startup drops whitelist entries unused for more than 15 days and persists the change', async () => {
+  const now = Date.now();
+  const writes = [];
+  const stored = {
+    whitelist: [
+      { path: '/home/me/recent', addedAt: now, lastUsedAt: now - 14 * DAY_MS },
+      { path: '/home/me/stale', addedAt: now, lastUsedAt: now - 16 * DAY_MS },
+    ],
+  };
+  const { send, ports } = boot({ stored, writes });
+  await settle();
+  assert.deepEqual(plain(stored.whitelist).map((e) => e.path), ['/home/me/recent']);
+  assert.equal(writes.length, 1);
+
+  const list = await send({ type: 'WHITELIST_LIST' });
+  assert.deepEqual(list.whitelist.map((e) => e.path), ['/home/me/recent']);
+  assert.equal(ports.length, 0, 'managing the whitelist never starts the host');
+});
+
+test('an EXEC prunes stale entries before sending the paths to the host', async () => {
+  const now = Date.now();
+  const { ports, send } = boot({
+    stored: { whitelist: [{ path: '/home/me/stale', addedAt: now, lastUsedAt: now - 20 * DAY_MS }] },
+  });
+  await settle();
+  send({ type: 'EXEC_SHELL', cmd: 'ls', cwd: '.' });
+  assert.deepEqual(ports[0].sent[0].whitelist_paths, []);
+});
+
+test('WHITELIST_ADD stores an absolute path with its timestamps', async () => {
+  const { send, stored } = boot();
+  await settle();
+  const before = Date.now();
+  const response = await send({ type: 'WHITELIST_ADD', path: ' /home/me/projects ' });
+  assert.equal(response.ok, true);
+  assert.equal(response.whitelist.length, 1);
+  const [entry] = response.whitelist;
+  assert.equal(entry.path, '/home/me/projects');
+  assert.ok(entry.addedAt >= before && entry.lastUsedAt >= before);
+  assert.deepEqual(stored.whitelist, response.whitelist);
+});
+
+test('WHITELIST_ADD accepts Windows drive and UNC paths and rejects relative ones', async () => {
+  const { send, stored } = boot();
+  await settle();
+  assert.equal((await send({ type: 'WHITELIST_ADD', path: 'C:\\Projects' })).ok, true);
+  assert.equal((await send({ type: 'WHITELIST_ADD', path: '\\\\server\\share' })).ok, true);
+  const rejected = await send({ type: 'WHITELIST_ADD', path: 'relative/dir' });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /absolute path/);
+  assert.deepEqual(stored.whitelist.map((e) => e.path), ['C:\\Projects', '\\\\server\\share']);
+});
+
+test('WHITELIST_REMOVE drops the named path and keeps the rest', async () => {
+  const now = Date.now();
+  const { send, stored } = boot({
+    stored: {
+      whitelist: [
+        { path: '/home/me/a', addedAt: now, lastUsedAt: now },
+        { path: '/home/me/b', addedAt: now, lastUsedAt: now },
+      ],
+    },
+  });
+  await settle();
+  const response = await send({ type: 'WHITELIST_REMOVE', path: '/home/me/a' });
+  assert.deepEqual(response.whitelist.map((e) => e.path), ['/home/me/b']);
+  assert.deepEqual(stored.whitelist.map((e) => e.path), ['/home/me/b']);
+});
+
+test('a whitelist_hit in the reply refreshes that path lastUsedAt', async () => {
+  const now = Date.now();
+  const stale = now - 5 * DAY_MS;
+  const { ports, send, stored } = boot({
+    stored: { whitelist: [{ path: '/home/me/a', addedAt: stale, lastUsedAt: stale }] },
+  });
+  await settle();
+  const response = send({ type: 'EXEC_SHELL', cmd: 'ls', cwd: '/home/me/a' });
+  ports[0].reply({ req_id: '1', status: 200, body: { status: 'executed', exit_code: 0, whitelist_hit: '/home/me/a' } });
+  assert.equal((await response).ok, true);
+  assert.ok(stored.whitelist[0].lastUsedAt >= now, 'the hit must count as use');
+  assert.equal(stored.whitelist[0].addedAt, stale);
+});
+
+test('an older daemon that sends no whitelist_hit leaves lastUsedAt alone', async () => {
+  const stale = Date.now() - 5 * DAY_MS;
+  const writes = [];
+  const { ports, send } = boot({
+    stored: { whitelist: [{ path: '/home/me/a', addedAt: stale, lastUsedAt: stale }] },
+    writes,
+  });
+  await settle();
+  const writesBefore = writes.length;
+  const response = send({ type: 'EXEC_SHELL', cmd: 'ls', cwd: '/home/me/a' });
+  ports[0].reply({ req_id: '1', status: 200, body: { status: 'executed', exit_code: 0 } });
+  await response;
+  assert.equal(writes.length, writesBefore, 'nothing was written');
+});
+
+test('approving with whitelist_cwd stores the resolved cwd the daemon reported', async () => {
+  const { ports, send, stored } = boot();
+  await settle();
+  const response = send({
+    type: 'EXEC_SHELL',
+    cmd: 'ls',
+    cwd: 'src',
+    approval_id: 'a1',
+    whitelist_cwd: true,
+    resolved_cwd: '/home/me/project/src',
+  });
+  ports[0].reply({ req_id: '1', status: 200, body: { status: 'executed', exit_code: 0 } });
+  await response;
+  assert.deepEqual(stored.whitelist.map((e) => e.path), ['/home/me/project/src']);
+});
+
+test('approving once, without whitelisting, stores nothing', async () => {
+  const { ports, send, stored } = boot();
+  await settle();
+  const response = send({
+    type: 'EXEC_SHELL',
+    cmd: 'ls',
+    approval_id: 'a1',
+    whitelist_cwd: false,
+    resolved_cwd: '/home/me/project',
+  });
+  ports[0].reply({ req_id: '1', status: 200, body: { status: 'executed', exit_code: 0 } });
+  await response;
+  assert.equal(stored.whitelist, undefined);
+});
+
+test('a failed approval does not whitelist its path', async () => {
+  const { ports, send, stored } = boot();
+  await settle();
+  const response = send({
+    type: 'EXEC_SHELL',
+    cmd: 'ls',
+    whitelist_cwd: true,
+    resolved_cwd: '/home/me/project',
+  });
+  ports[0].reply({ req_id: '1', status: 500, body: { error: 'boom' } });
+  await response;
+  assert.equal(stored.whitelist, undefined);
 });
 
 test('a 402 from the host becomes license_required', async () => {

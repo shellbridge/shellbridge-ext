@@ -50,7 +50,7 @@ The license cache (`~/.shellbridge/license.json`) is signed with HMAC-SHA256 ove
 3. Choose **Load unpacked** and select `extension/`.
 4. Open the ShellBridge popup and click **Test Connection**. If it reports the host is missing, run `ShellBridge.exe` once (Windows) or `shellbridge install` (Linux, macOS) to register the host for this browser.
 5. Turn **ShellBridge ON** in the popup. The floating panel is hidden while it is off.
-6. Open a supported provider page and use **Insert Turn-1 Prompt** in the panel.
+6. Open a supported provider page and use **Send Core Prompt** in the panel. The prompt it sends is editable in the popup's **Core prompt** card; **Reset to default** restores the shipped text.
 
 ## Package the extension for the stores
 
@@ -113,5 +113,7 @@ cd extension && node --test tests
 ```
 
 Blocked commands offer **Deny**, **Whitelist This Path**, and **Approve & Run**. Whitelisting
-trusts the command's resolved working directory for that web conversation only; it does not
-carry across conversations or daemon restarts.
+trusts the command's resolved working directory. The extension keeps whitelisted paths in its
+local storage, so they survive restarts and apply to every conversation. The popup's **Whitelisted
+paths** card lists them with their last use, removes them, and adds new ones. A path unused for
+15 days is removed automatically; each command that runs inside a whitelisted path refreshes it.
