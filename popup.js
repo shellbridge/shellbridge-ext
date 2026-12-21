@@ -26,6 +26,8 @@ const whitelistList = document.getElementById("whitelistList");
 const whitelistEmpty = document.getElementById("whitelistEmpty");
 const whitelistPath = document.getElementById("whitelistPath");
 const whitelistAdd = document.getElementById("whitelistAdd");
+const whitelistBody = document.getElementById("whitelistBody");
+const toggleWhitelist = document.getElementById("toggleWhitelist");
 // Shared helpers (resolveCorePrompt, whitelist age, defaults) come from adapters/protocol.js, loaded before this file.
 const protocol = globalThis.ShellBridgeProtocol;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -333,6 +335,31 @@ resetCorePrompt.addEventListener("click", async () => {
   corePromptText.value = protocol.DEFAULT_CORE_PROMPT;
   status.textContent = "Core prompt reset to the default";
 });
+
+function setWhitelistExpanded(expanded) {
+  whitelistBody.hidden = !expanded;
+  toggleWhitelist.setAttribute("aria-expanded", String(expanded));
+}
+
+// Like the core prompt, the whitelist is consulted on demand, so the card starts collapsed.
+setWhitelistExpanded(false);
+
+toggleWhitelist.addEventListener("click", () => {
+  setWhitelistExpanded(whitelistBody.hidden);
+});
+
+// The example path follows the running OS: C:\ on Windows, /Users on macOS, /home elsewhere (Linux).
+function examplePath(os) {
+  if (os === "win") return "C:\\Users\\me\\projects";
+  if (os === "mac") return "/Users/me/projects";
+  return "/home/me/projects";
+}
+
+detectTarget()
+  .then((target) => {
+    whitelistPath.placeholder = examplePath(target.os);
+  })
+  .catch(() => {});
 
 // "today", "1 day ago", "N days ago" for the last time a whitelisted path ran a command.
 function describeAge(at, now = Date.now()) {

@@ -309,14 +309,21 @@
     </section>
 
     <section class="card" id="whitelistBox">
-      <div class="card-title">Whitelisted paths</div>
-      <p class="hint gap">Commands run in these paths without approval. Paths unused for 15 days are removed automatically.</p>
-      <ul class="path-list" id="whitelistList"></ul>
-      <p class="hint gap" id="whitelistEmpty" hidden>No whitelisted paths yet. Whitelist a path from the approval panel, or add one below.</p>
-      <label for="whitelistPath">Add a path</label>
-      <div class="row">
-        <input id="whitelistPath" type="text" autocomplete="off" spellcheck="false" placeholder="/home/me/projects">
-        <button id="whitelistAdd" class="secondary" type="button">Add</button>
+      <div class="card-title">
+        <span>Whitelisted paths</span>
+        <button id="toggleWhitelist" class="collapse-btn" type="button" aria-expanded="false" aria-controls="whitelistBody" title="Show or hide whitelisted paths">
+          <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <div id="whitelistBody" hidden>
+        <p class="hint gap">Commands run in these paths without approval. Paths unused for 15 days are removed automatically.</p>
+        <ul class="path-list" id="whitelistList"></ul>
+        <p class="hint gap" id="whitelistEmpty" hidden>No whitelisted paths yet. Whitelist a path from the approval panel, or add one below.</p>
+        <label for="whitelistPath">Add a path</label>
+        <div class="row">
+          <input id="whitelistPath" type="text" autocomplete="off" spellcheck="false" placeholder="/home/me/projects">
+          <button id="whitelistAdd" class="secondary" type="button">Add</button>
+        </div>
       </div>
     </section>
 

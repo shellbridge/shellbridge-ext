@@ -36,7 +36,7 @@ const REQUIRED_IDS = [
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
   'corePromptBody', 'toggleCorePrompt', 'corePromptText', 'saveCorePrompt', 'resetCorePrompt',
-  'whitelistList', 'whitelistEmpty', 'whitelistPath', 'whitelistAdd',
+  'whitelistBox', 'whitelistBody', 'toggleWhitelist', 'whitelistList', 'whitelistEmpty', 'whitelistPath', 'whitelistAdd',
 ];
 
 function htmlIds(html) {
@@ -567,6 +567,31 @@ test('the core prompt arrow toggles the editor and reports its state', async () 
   await arrow.click();
   assert.equal(ids.get('corePromptBody').hidden, false);
   assert.equal(arrow.attributes['aria-expanded'], 'true');
+});
+
+test('the whitelist arrow hides and shows the paths, collapsed by default', async () => {
+  const ids = boot({ health: null });
+  await settle();
+  const arrow = ids.get('toggleWhitelist');
+  assert.equal(ids.get('whitelistBody').hidden, true, 'collapsed by default');
+  assert.equal(arrow.attributes['aria-expanded'], 'false');
+  await arrow.click();
+  assert.equal(ids.get('whitelistBody').hidden, false);
+  assert.equal(arrow.attributes['aria-expanded'], 'true');
+  await arrow.click();
+  assert.equal(ids.get('whitelistBody').hidden, true);
+});
+
+test('the whitelist example path follows the running OS', async () => {
+  const windows = boot({ health: null, platformInfo: { os: 'win', arch: 'x86-64' } });
+  await settle();
+  assert.equal(windows.get('whitelistPath').placeholder, 'C:\\Users\\me\\projects');
+  const linux = boot({ health: null, platformInfo: { os: 'linux', arch: 'x86-64' } });
+  await settle();
+  assert.equal(linux.get('whitelistPath').placeholder, '/home/me/projects');
+  const mac = boot({ health: null, platformInfo: { os: 'mac', arch: 'arm64' } });
+  await settle();
+  assert.equal(mac.get('whitelistPath').placeholder, '/Users/me/projects');
 });
 
 test('the whitelist card lists each path with its last use and the retention note', async () => {
