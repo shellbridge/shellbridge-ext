@@ -30,7 +30,7 @@ function loadAdapterInSandbox(provider, globals = {}) {
   sandbox.location = { origin: 'https://chatgpt.com', pathname: '/' };
   // The insert path awaits a task beat; the vm has no timers unless a test
   // supplies them. Only the globals a plain browser always has are defaulted.
-  Object.assign(sandbox, { setTimeout, Date }, globals);
+  Object.assign(sandbox, { setTimeout, clearTimeout, Date }, globals);
   vm.createContext(sandbox);
   for (const file of ['protocol.js', 'base.js', `${provider}.js`]) {
     const source = fs.readFileSync(path.join(__dirname, '..', 'adapters', file), 'utf8');
@@ -164,6 +164,174 @@ test('chatgpt adapter identifies the conversation by URL path', () => {
 
   // Scanning consult the document, which the sandbox does not have.
   assert.throws(() => conversation.isStreaming(), new RegExp(NO_DOM));
+});
+
+// A claude.ai user turn: <div data-cds="UserMessage"> wrapping the message in
+// <div data-testid="user-message">, plus the controls the turn also renders.
+function claudeUserTurn(text) {
+  const message = { textContent: text };
+  const turn = {
+    isConnected: true,
+    contains: () => false,
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    textContent: `2 minutes ago${text}`,
+    matches: (selector) => selector.includes('data-cds="UserMessage"'),
+    querySelector: (selector) => (selector === '[data-testid="user-message"]' ? message : null),
+    querySelectorAll: () => [],
+  };
+  return turn;
+}
+
+function claudePage(turns) {
+  return {
+    querySelectorAll: (selector) => (selector.includes('data-cds="UserMessage"') ? turns : []),
+  };
+}
+
+// claude.ai keeps the conversation on its side, so nothing may be replayed — but
+// the page can still say whether a result became a user turn. That is what the
+// retry path needs: a first message moves the chat from /new to /chat/<uuid>, so
+// the conversation id changes exactly when the confirmation is needed, and
+// "unknown" would give up on a send that actually landed.
+test('claude confirms a landed result from the transcript without replaying', () => {
+  const sent = '<shell_result id="1" exit_code="0">/home/me</shell_result>';
+  const { adapter } = loadForDocument(
+    'claude',
+    claudePage([claudeUserTurn('earlier question'), claudeUserTurn(sent)]),
+  );
+
+  assert.equal(adapter.hasUserTurn(sent), true);
+  // Whitespace is compared away, as the transcript itself renders it.
+  assert.equal(adapter.hasUserTurn('<shell_result id="1" exit_code="0">/home/me\n</shell_result>'), true);
+  assert.equal(adapter.hasUserTurn('<shell_result id="9">never sent</shell_result>'), false);
+  // The turn's own extras (a timestamp) never have to match: only the message
+  // node inside the turn is read.
+  assert.equal(adapter.hasUserTurn('2 minutes ago'), false);
+
+  // Replay stays off: only hasUserTurn reads these selectors.
+  assert.equal(adapter.buildPrompt('next'), 'next');
+  assert.equal(JSON.parse(JSON.stringify(adapter.getTranscript())).length, 0);
+});
+
+// A provider that declares neither set of turn selectors cannot tell either way.
+test('hasUserTurn stays unknown for a provider with no turn selectors', () => {
+  for (const provider of ['chatgpt', 'deepseek', 'copilot']) {
+    const { adapter } = loadForDocument(provider, documentFor({}));
+    assert.equal(adapter.hasUserTurn('anything'), null, provider);
+  }
+});
+
+// The live send control is a type="submit" button inside
+// [data-cds-part="send-slot"], reached through the declared slot selector (its
+// glyph is a span, so the structural svg-icon arm cannot see it) and scoped to
+// the composer card.
+test('claude insertAndSend clicks the send-slot control', async () => {
+  const editor = new TextAreaElement();
+  const clicked = [];
+  const submit = {
+    id: 'send-slot',
+    disabled: false,
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    matches: (selector) => selector.includes('[data-cds-part="send-slot"]') && !/Stop/i.test(selector),
+    click: () => {
+      clicked.push('send-slot');
+      editor.value = '';
+    },
+  };
+  const card = {
+    matches: (selector) => selector.includes('[data-cds-part="composer-card"]'),
+    contains: (node) => node === submit,
+    querySelectorAll: () => [],
+  };
+  Object.defineProperty(editor, 'parentElement', { get: () => card, configurable: true });
+
+  const document = {
+    querySelectorAll: (selector) => {
+      // The stop probes and the stop arm of the send declaration come first: the
+      // send test id also contains the editor's test id as a substring.
+      if (selector.includes('data-is-streaming') || /Stop/i.test(selector)) return [];
+      if (selector.includes('[data-cds-part="send-slot"]')) return [submit];
+      if (selector.includes('data-testid="chat-input"')) return [editor];
+      return [];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('claude', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  assert.deepEqual(clicked, ['send-slot']);
+});
+
+// An empty composer disables the send button natively, so a click before Claude
+// ingests the draft would be spent on nothing. The control must be skipped while
+// disabled — and reported honestly, not as a success, when it never enables.
+test('claude skips a disabled send control and reports the draft unsent', async () => {
+  const editor = new TextAreaElement();
+  const clicked = [];
+  const disabled = {
+    id: 'send-slot',
+    disabled: true,
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    matches: (selector) => selector.includes('[data-cds-part="send-slot"]') && !/Stop/i.test(selector),
+    click: () => clicked.push('send-slot'),
+  };
+  const card = {
+    matches: (selector) => selector.includes('[data-cds-part="composer-card"]'),
+    contains: (node) => node === disabled,
+    querySelectorAll: () => [],
+  };
+  Object.defineProperty(editor, 'parentElement', { get: () => card, configurable: true });
+
+  const document = {
+    querySelectorAll: (selector) => {
+      if (selector.includes('data-is-streaming') || /Stop/i.test(selector)) return [];
+      if (selector.includes('[data-cds-part="send-slot"]')) return [disabled];
+      if (selector.includes('data-testid="chat-input"')) return [editor];
+      return [];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('claude', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Composer did not submit');
+  // The draft is still there, so the caller may confirm it from the transcript.
+  assert.equal(result.retryable, true);
+  assert.deepEqual(clicked, []);
 });
 
 // A `<pre>` fake for the fallback-response path. `findShellCalls` scans the
@@ -364,14 +532,22 @@ test('the bootstrap placeholder block is a response but yields no call', () => {
   assert.equal(adapter.findShellCalls(responses[0]).length, 0);
 });
 
-test('only chatgpt and copilot opt into the fallback and session scoping', () => {
+// A fallback response is only declared where the host tags no turns when signed
+// out; a per-tab session is declared wherever a fresh chat keeps a bare path.
+test('only chatgpt falls back to code blocks; new chats are tab-scoped', () => {
   assert.equal(loadConfig('chatgpt').fallbackResponseSelector, 'pre');
+  for (const provider of ['gemini', 'claude', 'deepseek', 'copilot']) {
+    assert.equal(loadConfig(provider).fallbackResponseSelector, undefined, `${provider}.fallbackResponseSelector`);
+  }
   assert.equal(loadConfig('chatgpt').sessionScopedRoot, true);
   assert.equal(loadConfig('copilot').sessionScopedRoot, true);
+  // claude.ai gets its own path once the first message creates the chat, so the
+  // id taken from that path is the real conversation. The fresh-path window is
+  // left unscoped until it is confirmed against the live app; if it turns out to
+  // outlast the send, claude.js switches to the copilot pattern
+  // (sessionScopedRoot plus sessionScopedPaths ['', '/new']).
   for (const provider of ['gemini', 'claude', 'deepseek']) {
-    const config = loadConfig(provider);
-    assert.equal(config.fallbackResponseSelector, undefined, `${provider}.fallbackResponseSelector`);
-    assert.equal(config.sessionScopedRoot, undefined, `${provider}.sessionScopedRoot`);
+    assert.equal(loadConfig(provider).sessionScopedRoot, undefined, `${provider}.sessionScopedRoot`);
   }
 });
 
@@ -456,6 +632,7 @@ test('copilot skips the stop control in the send slot and clicks the send button
     HTMLInputElement: InputElement,
     InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -509,6 +686,89 @@ test('copilot keys a response signature on its stable message id', () => {
   assert.equal(adapter.responseKey(nested), 'msg-inner');
   // A turn with no id falls back to the array index in content.js.
   assert.equal(adapter.responseKey({ getAttribute: () => null, querySelector: () => null }), null);
+});
+
+// The live claude.ai DOM: a tiptap/ProseMirror composer at
+// [data-testid="chat-input"], a send control inside [data-cds-part="send-slot"]
+// whose glyph is a span (so base.js's primary-action icon search misses it), and
+// assistant turns carrying data-turn-key and data-is-streaming.
+test('claude selectors target the live composer, send slot and assistant turns', () => {
+  const config = loadConfig('claude');
+  assert.ok(config.editorSelector.includes('div[data-testid="chat-input"][contenteditable="true"]'));
+  assert.ok(config.responseSelector.includes('[data-testid="assistant-message"]'));
+  assert.ok(config.sendButtonSelector.includes('[data-cds-part="send-slot"] button'));
+  assert.ok(config.sendButtonSelector.includes('button[type="submit"]'));
+  assert.ok(config.stopButtonSelector.includes('[data-is-streaming="true"]'));
+  assert.ok(config.composerScopeSelector.includes('[data-cds-part="composer-card"]'));
+  // #box is the same node's id but far too generic to select on.
+  assert.equal(config.editorSelector.includes('#box'), false);
+  // The React profiling wrapper must never become the response root: it is the
+  // turn's ancestor, so the outermost dedupe would pick it and pull the copy /
+  // read-aloud / retry toolbar into every response's text.
+  assert.equal(config.responseSelector.includes('data-perf-row'), false);
+});
+
+// claude.ai's transcript is virtualized, so the array position stops identifying
+// a turn once old rows unmount. The turn carries data-turn-key itself.
+test('claude keys a response signature on its stable turn key', () => {
+  const { adapter } = loadForDocument('claude', documentFor({}));
+  const own = { getAttribute: (name) => (name === 'data-turn-key' ? '01a2-hub-reply' : null) };
+  assert.equal(adapter.responseKey(own), '01a2-hub-reply');
+  // A build that wraps the message still resolves through the descendant.
+  const nested = {
+    getAttribute: () => null,
+    querySelector: (selector) => (selector === '[data-turn-key]' ? { getAttribute: () => '01a3-hub-reply' } : null),
+  };
+  assert.equal(adapter.responseKey(nested), '01a3-hub-reply');
+  // A turn with no key falls back to the array index in content.js.
+  assert.equal(adapter.responseKey({ getAttribute: () => null, querySelector: () => null }), null);
+});
+
+test('only claude renames the response key attribute', () => {
+  assert.equal(loadConfig('claude').responseKeyAttribute, 'data-turn-key');
+  for (const provider of ['chatgpt', 'gemini', 'deepseek', 'copilot']) {
+    assert.equal(loadConfig(provider).responseKeyAttribute, undefined, provider);
+  }
+});
+
+// The streaming flag lives on the assistant turn, so isStreaming never depends on
+// a localized label. A finished turn carries "false" and must not read as live.
+test('claude reports streaming from the assistant turn flag alone', () => {
+  const streaming = {
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+  };
+  const live = loadForDocument('claude', {
+    querySelectorAll: (selector) => (selector.includes('data-is-streaming="true"') ? [streaming] : []),
+  });
+  assert.equal(live.adapter.isStreaming(), true);
+
+  // A completed turn carries data-is-streaming="false", so the selector does not
+  // match it and history never reads as a live reply.
+  const idle = loadForDocument('claude', { querySelectorAll: () => [] });
+  assert.equal(idle.adapter.isStreaming(), false);
+
+  // A hidden one (an unmounted turn kept in the DOM) is not a live reply either.
+  const hidden = loadForDocument('claude', {
+    querySelectorAll: (selector) =>
+      selector.includes('data-is-streaming="true"')
+        ? [{ isConnected: true, getAttribute: () => null, getBoundingClientRect: () => ({ width: 0, height: 0 }) }]
+        : [],
+  });
+  assert.equal(hidden.adapter.isStreaming(), false);
+});
+
+// A created chat lives at /chat/<uuid>, so the path identifies it and the id is
+// taken straight from the URL.
+test('claude scopes a created chat to its own path', () => {
+  const writes = [];
+  const conversation = loadAdapterInSandbox('claude', {
+    location: { origin: 'https://claude.ai', pathname: '/chat/01a29f6b-3aff/' },
+    sessionStorage: { getItem: () => null, setItem: (key, value) => writes.push([key, value]) },
+  }).adapter;
+  assert.equal(conversation.getConversationId(), 'https://claude.ai/chat/01a29f6b-3aff');
+  assert.deepEqual(writes, []);
 });
 
 // Anonymous chats never leave "/", so the id must be scoped per tab; storage
@@ -995,6 +1255,7 @@ test('insertAndSend clicks a visible send button even when an earlier one is hid
     HTMLInputElement: InputElement,
     InputEvent: fake.InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1024,6 +1285,7 @@ test('insertAndSend reports a composer that never submits instead of claiming su
     HTMLInputElement: InputElement,
     InputEvent: fake.InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1072,6 +1334,7 @@ test('insertAndSend reads the live composer after a send remounts it', async () 
       }
     },
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1128,12 +1391,316 @@ test('insertAndSend finds the composer submit button without a declared selector
     HTMLInputElement: InputElement,
     InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
   const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
   assert.equal(result.ok, true);
   assert.deepEqual(clicked, ['submit']);
+});
+
+// A build with no discoverable send control at all is exactly what Enter is
+// for. The gating that keeps Enter off a disabled button must not also silence
+// it here, or a send the old path completed would be reported as failed.
+test('Enter submits a composer whose send control cannot be found', async () => {
+  const editor = new TextAreaElement();
+  const entered = [];
+  editor.dispatchEvent = (event) => {
+    entered.push(event.type);
+    if (event.type === 'keydown') editor.value = '';
+    return true;
+  };
+  editor.focus = () => {};
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      // No stop control and no send control: nothing to click, nothing to wait on.
+      return [];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('chatgpt', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    KeyboardEvent: class KeyboardEvent {
+      constructor(type) {
+        this.type = type;
+      }
+    },
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  // The key sequence reached the composer (the draft write dispatches an input).
+  assert.deepEqual(entered.filter((type) => type !== 'input'), ['keydown', 'keypress', 'keyup']);
+});
+
+// A composer that empties only after the 1.5 s floor is a large replay, not a
+// failure: the confirmation window scales with the payload so a paste of tens
+// of kilobytes is not reported as unsent.
+test('a large paste is given a longer confirmation window than a small result', async () => {
+  const editor = new TextAreaElement();
+  let clearsAt = 0;
+  const send = {
+    id: 'send',
+    disabled: false,
+    isConnected: true,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    click: () => {
+      clearsAt = Date.now() + 2500;
+    },
+  };
+  // The draft is consumed 2.5 s after the click: longer than the 1.5 s floor,
+  // short of the ~4 s window a 24 KB replay earns.
+  Object.defineProperty(editor, 'value', {
+    configurable: true,
+    get() {
+      return clearsAt && Date.now() >= clearsAt ? '' : this._value ?? '';
+    },
+    set(next) {
+      this._value = String(next);
+    },
+  });
+  const fake = fakeDom({ editor, buttons: [send] });
+
+  const { adapter } = loadAdapterInSandbox('chatgpt', {
+    document: fake.document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: fake.InputEvent,
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  // 24 KB: the window scales to ~4 s, past the late clear.
+  const result = await adapter.insertAndSend('x'.repeat(24000));
+  assert.equal(result.ok, true);
+  assert.deepEqual(fake.clicked, ['send']);
+});
+
+// "Generation started" is proof the draft was accepted even while the composer
+// still shows it: Quill can paint the reply before it repaints the empty box.
+// The stop control appears as a result of the click, which is the transition
+// that counts.
+test('a send is confirmed when the provider starts generating', async () => {
+  const editor = new TextAreaElement();
+  let stopVisible = false;
+  const stop = {
+    id: 'stop',
+    disabled: false,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+  };
+  const send = {
+    id: 'send',
+    disabled: false,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    // The submit starts generation and leaves the draft in the box.
+    click: () => {
+      stopVisible = true;
+    },
+  };
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (selector.includes('stop-button')) return stopVisible ? [stop] : [];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [send];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('gemini', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+});
+
+// A stream that was already running when the control was clicked proves nothing
+// about this draft, so it must not be read as a successful send.
+test('a stop control that was already there does not confirm a send', async () => {
+  const editor = new TextAreaElement();
+  const stop = {
+    id: 'stop',
+    disabled: false,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+  };
+  const send = {
+    id: 'send',
+    disabled: false,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    click: () => {},
+  };
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (selector.includes('stop-button')) return [stop];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [send];
+    },
+  };
+
+  const { adapter } = loadAdapterInSandbox('gemini', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Composer did not submit');
+  // The caller may retry a draft that is provably still in the box.
+  assert.equal(result.retryable, true);
+});
+
+// Quill disables its send control while it ingests a large paste. Burning the
+// single Enter attempt then would submit nothing, and the button — by now
+// enabled — would find Enter already marked tried. Enter must wait for an
+// enabled control, and the control must be the one that sends.
+test('Enter is not spent while the send control is still disabled', async () => {
+  const editor = new TextAreaElement();
+  const entered = [];
+  let enabledAt = Date.now() + 300;
+  const send = {
+    id: 'send',
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 20, height: 20 }),
+    get disabled() {
+      return Date.now() < enabledAt;
+    },
+    matches: () => false,
+    click: () => {
+      // A click before the button is enabled does not send anything.
+      if (Date.now() >= enabledAt) editor.value = '';
+    },
+  };
+  // The control is present the whole time and merely disabled — the state
+  // Quill is in while it ingests a large paste.
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (selector.includes('stop-button')) return [];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [send];
+    },
+  };
+  const fake = {
+    entered,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    document,
+  };
+
+  const { adapter } = loadAdapterInSandbox('chatgpt', {
+    document: fake.document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    // Only the presence of the constructor is required for Enter to be offered.
+    KeyboardEvent: class KeyboardEvent {
+      constructor(type) {
+        this.type = type;
+        entered.push(type);
+      }
+    },
+    InputEvent: fake.InputEvent,
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  // Enter never fired: the enabled button did the job on its own.
+  assert.deepEqual(entered, []);
+  // The control existed the whole time; only its enabled state changed.
+  assert.ok(Date.now() >= enabledAt);
+});
+
+// The retry path needs the transcript to say whether a result landed. Providers
+// that declare user turns answer; the rest return "unknown", never "absent".
+test('hasUserTurn reports whether the message is already a user turn', () => {
+  const turns = [
+    geminiTurn('user-query', 'set the goal and run it', { textSelector: 'user-query-content' }),
+    geminiTurn('model-response', '<shell_call id="1" cwd=".">pwd</shell_call>'),
+  ];
+  const { adapter } = loadForDocument('gemini', geminiPage({ turns }));
+
+  assert.equal(adapter.hasUserTurn('set the goal and run it'), true);
+  // Whitespace is compared away, as the transcript itself renders it.
+  assert.equal(adapter.hasUserTurn('set  the goal\nand run it'), true);
+  assert.equal(adapter.hasUserTurn('<shell_result id="9">never sent</shell_result>'), false);
+
+  // A sent result carries the replay fence; the page shows the message without
+  // it, so the lookup must unwrap the fence before comparing — or a landed
+  // result reads as absent and is sent a second time.
+  const fenced = adapter.buildPrompt('the result body');
+  assert.match(fenced, /\[shellbridge message\]/);
+  const landed = loadForDocument(
+    'gemini',
+    geminiPage({
+      turns: [geminiTurn('user-query', 'the result body', { textSelector: 'user-query-content' })],
+    }),
+  );
+  assert.equal(landed.adapter.hasUserTurn(fenced), true);
+
+  // A provider that declares no user turns cannot tell either way.
+  const chatgpt = loadForDocument('chatgpt', documentFor({}));
+  assert.equal(chatgpt.adapter.hasUserTurn('anything'), null);
 });
 
 // The live deepseek composer ships as `<textarea name="search"
@@ -1170,6 +1737,7 @@ test('deepseek insertAndSend finds the live textarea and div-role send control',
     HTMLInputElement: InputElement,
     InputEvent: fake.InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1225,6 +1793,7 @@ test('copilot insertAndSend finds the submit control inside the composer wrapper
     HTMLInputElement: InputElement,
     InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1283,6 +1852,7 @@ test('copilot insertAndSend clicks the localized send-slot control', async () =>
     HTMLInputElement: InputElement,
     InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 
@@ -1348,6 +1918,7 @@ test('deepseek never clicks a primary control outside the composer', async () =>
     HTMLInputElement: InputElement,
     InputEvent,
     setTimeout,
+    clearTimeout,
     Date,
   });
 

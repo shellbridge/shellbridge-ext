@@ -338,6 +338,24 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return now - lastActivityAt >= idleMs;
   }
 
+  // What to do about a result whose send was not confirmed. `landed` is what
+  // the transcript says about the message: true (it is a user turn now), false
+  // (it is not) or null (the provider cannot tell).
+  //
+  //  - 'done'    the message reached the chat; clear the false error.
+  //  - 'wait'    a stream is running, or the first negative check has not been
+  //              repeated yet: a lagging transcript must not be read as absent.
+  //  - 'retry'   the message is provably absent and no attempt is spent yet.
+  //  - 'give-up' unknown, already retried, or out of attempts.
+  function retryDelivery({ landed, streaming, attempts, maxAttempts, confirmed = false }) {
+    if (landed === true) return 'done';
+    // An unknown transcript is never worth a duplicate: today's behaviour.
+    if (landed === null) return 'give-up';
+    if (streaming) return 'wait';
+    if (attempts >= maxAttempts) return 'give-up';
+    return confirmed ? 'retry' : 'wait';
+  }
+
   // The message that asks the model to finish or clear a goal it has left set.
   function buildGoalCheck(goal) {
     return [
@@ -522,6 +540,7 @@ For now, just cknowledge your role and await the user's instructions in one cons
     fitReplayHistory,
     buildReplayPrompt,
     goalCheckDue,
+    retryDelivery,
     buildGoalCheck,
     formatElapsed,
     truncateCommand,

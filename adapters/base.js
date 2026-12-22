@@ -14,6 +14,16 @@
   // next control (or Enter) is tried. Re-rendering a composer after a send is
   // not instant; 500 ms was too short for real builds.
   const COMPOSER_CONSUME_MS = 1500;
+  // A replayed conversation puts tens of kilobytes in the composer, and a
+  // framework needs proportionally longer to ingest the paste and submit it.
+  // The confirmation window therefore grows with the payload past a threshold
+  // that a plain <shell_result> never reaches.
+  const SEND_CONFIRM_CHARS_PER_MS = 8;
+  const SEND_CONFIRM_THRESHOLD_CHARS = 4000;
+  const SEND_CONFIRM_MAX_MS = 8000;
+  // The last characters of the message an already-rendered user turn is matched
+  // on: the part fitReplayHistory never clips.
+  const HAS_USER_TURN_TAIL_CHARS = 200;
   // How far up from the composer the structural send-button search walks.
   const COMPOSER_ANCESTOR_DEPTH = 12;
   // The wrapper that owns a provider's composer and its send control when the
@@ -51,6 +61,16 @@
   function isDisabled(button, disabledSelector) {
     if (button.disabled || button.getAttribute('aria-disabled') === 'true') return true;
     return Boolean(disabledSelector && button.matches?.(disabledSelector));
+  }
+
+  // The window a send gets to prove itself. A small result keeps the floor; a
+  // long replay gets up to the cap, because the composer has to ingest the
+  // whole paste before it can submit it.
+  function sendConfirmMs(payload) {
+    const len = String(payload || '').length;
+    if (len <= SEND_CONFIRM_THRESHOLD_CHARS) return COMPOSER_CONSUME_MS;
+    const scaled = COMPOSER_CONSUME_MS + Math.floor((len - SEND_CONFIRM_THRESHOLD_CHARS) / SEND_CONFIRM_CHARS_PER_MS);
+    return Math.min(scaled, SEND_CONFIRM_MAX_MS);
   }
 
   // Providers render several editors over the conversation lifetime (an open
@@ -268,20 +288,65 @@
     return String(editor.textContent || '');
   }
 
-  // The composer is "consumed" once its text is gone: that is the observable
-  // proof a submit handler ran and the message left the box. The composer is
-  // read through the selector on every poll, not through the node captured
-  // before the click: a send often remounts the editor (a first message moves
-  // the chat to its own URL), and the detached node keeps the old draft text,
-  // which would report a sent message as "did not submit".
-  async function composerConsumed(editorSelector) {
-    const deadline = Date.now() + COMPOSER_CONSUME_MS;
-    do {
-      await new Promise((resolve) => setTimeout(resolve, SEND_POLL_MS));
-      const live = findEditor(editorSelector);
-      if (!live || !editorText(live).trim()) return true;
-    } while (Date.now() < deadline);
-    return false;
+  // A send is proved by either of two signals, and one of them alone is not
+  // enough: an empty composer is the direct proof a submit handler ran, while
+  // a provider that starts generating has plainly accepted the draft even
+  // before the box repaints empty. The transition is what counts — a stream
+  // that was already running when the control was clicked says nothing about
+  // this draft, so it must not be read as success.
+  //
+  // The composer is read through the selector on every check, not through the
+  // node captured before the click: a send often remounts the editor (a first
+  // message moves the chat to its own URL), and the detached node keeps the old
+  // draft text, which would report a sent message as "did not submit".
+  //
+  // A MutationObserver (microtask delivery, no background-tab timer clamping)
+  // provides the promptness; the timeout only bounds the wait. The bare VM the
+  // adapter is tested in has no observer, so the poll is the fallback.
+  function waitForSubmit(editorSelector, confirmMs, wasStreaming, isStreaming) {
+    return new Promise((resolve) => {
+      const landed = () => {
+        const live = findEditor(editorSelector);
+        if (!live || !editorText(live).trim()) return true;
+        return !wasStreaming && isStreaming();
+      };
+      const finish = (value) => {
+        clearTimeout(timer);
+        clearTimeout(poll);
+        observer?.disconnect();
+        resolve(value);
+      };
+      // An immediate first check keeps a fast submit from waiting on the timer.
+      if (landed()) {
+        resolve(true);
+        return;
+      }
+      const timer = setTimeout(() => finish(false), confirmMs);
+      let poll = null;
+      let observer = null;
+      if (typeof window.MutationObserver === 'function' && document.documentElement) {
+        observer = new window.MutationObserver(() => {
+          if (landed()) finish(true);
+        });
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+        });
+      } else {
+        // Chained timers rather than setInterval: the bare VM the adapter is
+        // tested in has setTimeout but no setInterval.
+        const tick = () => {
+          if (landed()) {
+            finish(true);
+            return;
+          }
+          poll = setTimeout(tick, SEND_POLL_MS);
+        };
+        poll = setTimeout(tick, SEND_POLL_MS);
+      }
+    });
   }
 
   // A rich-text composer (ProseMirror) ingests DOM mutations and turns them
@@ -577,6 +642,22 @@
       // fresh chat on "/chat" until it is created, so that path qualifies too.
       sessionScopedPaths = [''],
       composerScopeSelector = DEFAULT_COMPOSER_SCOPE_SELECTOR,
+      // The attribute a provider stamps on a rendered turn to identify it. A
+      // virtualized transcript unmounts old turns, so the array position is not
+      // an identity; whichever attribute carries the provider's own id is
+      // declared here. Builds disagree on its name (data-message-id,
+      // data-turn-key), so it cannot stay hard-coded.
+      responseKeyAttribute = 'data-message-id',
+      // Turns that let a provider which keeps its own history still answer "is
+      // this message on the page now?". Replay is a separate concern below: a
+      // provider may declare these without replaying, and then only hasUserTurn
+      // reads them, never getTranscript. `transcriptTurnSelector` selects every
+      // turn, `userTurnSelector` filters the user ones, and
+      // `userTurnTextSelector` is the node inside a user turn that holds the
+      // message when the turn wraps more than the text.
+      transcriptTurnSelector,
+      userTurnSelector,
+      userTurnTextSelector,
     } = config;
 
     return {
@@ -655,11 +736,12 @@
       // whose turns carry a stable id return it here; the rest fall back to the
       // response index in content.js.
       responseKey(responseEl) {
-        const own = responseEl?.getAttribute?.('data-message-id');
+        const own = responseEl?.getAttribute?.(responseKeyAttribute);
         if (own) return String(own);
         // Some builds put the id on the rendered markdown inside the turn
         // rather than on the turn element itself.
-        const nested = responseEl?.querySelector?.('[data-message-id]')?.getAttribute?.('data-message-id');
+        const nested = responseEl?.querySelector?.(`[${responseKeyAttribute}]`)
+          ?.getAttribute?.(responseKeyAttribute);
         return nested ? String(nested) : null;
       },
 
@@ -720,10 +802,12 @@
       },
 
       // Honest send path: resolves `{ ok, error }` only once the composer has
-      // actually accepted the text (a real submit clears it). A click alone is
-      // not proof — ChatGPT's composer is a React form whose submit handler
-      // ignores synthetic/pointer events in some builds, which left the result
-      // sitting in the box while the panel claimed success.
+      // actually accepted the text (a real submit clears it, or the provider
+      // starts generating). A click alone is not proof — ChatGPT's composer is a
+      // React form whose submit handler ignores synthetic/pointer events in some
+      // builds, which left the result sitting in the box while the panel claimed
+      // success. A failure that is retryable lets content.js confirm the send
+      // from the transcript instead of silently dropping the result.
       async insertAndSend(text) {
         const draft = await this.insertDraft(text);
         if (draft !== true) {
@@ -731,20 +815,59 @@
         }
         const editor = findEditor(editorSelector);
         await settle();
+        // Whether generation was already running when the first control was
+        // touched: only a false → true transition proves this draft was
+        // accepted. Probed defensively because the adapter is unit-tested
+        // without a document.
+        let wasStreaming = false;
+        try {
+          wasStreaming = this.isStreaming();
+        } catch {
+          wasStreaming = false;
+        }
+        const isStreaming = () => {
+          try {
+            return this.isStreaming();
+          } catch {
+            return false;
+          }
+        };
+        const confirmMs = sendConfirmMs(text);
         // Each control is activated once. Re-clicking a submit that is already
         // working would double-send, so a candidate is tried once and the
-        // remaining ones (visible duplicates, Enter) get their turn in order.
+        // remaining ones (visible duplicates, Enter) get their turn in a later
+        // pass, one control at a time.
         const tried = new Set();
         let enterTried = false;
         // Whether any control was actually activated. A composer whose send
         // button is still disabled (DeepSeek enables it only after React ingests
         // the draft) must keep polling instead of being declared failed.
         let activated = false;
-        const deadline = Date.now() + SEND_DEADLINE_MS;
+        // Enter is the composer's own submit gesture. It is spent at most once,
+        // and only on a composer that is ready to submit: pressing it while
+        // every send control is still disabled (Quill ingesting a large paste)
+        // burns the only attempt on a box that cannot submit, and by the time
+        // the button enables it is already marked tried. With no discoverable
+        // control at all there is nothing to wait for — that is exactly the
+        // build Enter exists for — so it is pressed.
+        const enterReady = () => {
+          if (!editor || typeof window.KeyboardEvent !== 'function') return false;
+          const buttons = sendButtons(sendButtonSelector, editor, composerScopeSelector);
+          if (!buttons.length) return true;
+          return buttons.some(
+            (button) =>
+              !(stopButtonSelector && button.matches(stopButtonSelector)) &&
+              !isDisabled(button, sendDisabledSelector) &&
+              isVisible(button),
+          );
+        };
+        const deadline = Date.now() + Math.max(SEND_DEADLINE_MS, confirmMs * 2 + 500);
         while (Date.now() < deadline) {
           // Every candidate is considered, not just the first: providers keep
           // hidden duplicate composers (mobile/desktop) whose send button is
-          // the first DOM match but is never the one the user sees.
+          // the first DOM match but is never the one the user sees. One control
+          // per pass, so its confirmation lands before the next is touched and
+          // a duplicate composer can never be sent twice.
           let buttonTried = false;
           for (const button of sendButtons(sendButtonSelector, editor, composerScopeSelector)) {
             // Some composers reuse one slot for send and stop; never click it
@@ -756,27 +879,69 @@
             buttonTried = true;
             activated = true;
             clickElement(button);
-            if (await composerConsumed(editorSelector)) return { ok: true, error: null };
+            if (await waitForSubmit(editorSelector, confirmMs, wasStreaming, isStreaming)) {
+              return { ok: true, error: null };
+            }
+            break;
           }
-          // Enter is the composer's own submit gesture, tried after the button.
-          if (editor && !enterTried && !buttonTried) {
+          if (buttonTried) continue;
+          // Enter has its turn only once no send control is left to click, and
+          // only if one of them is enabled to do the same job.
+          if (!enterTried && enterReady()) {
             enterTried = true;
             pressEnter(editor);
-            if (await composerConsumed(editorSelector)) return { ok: true, error: null };
+            if (typeof window.KeyboardEvent === 'function') {
+              if (await waitForSubmit(editorSelector, confirmMs, wasStreaming, isStreaming)) {
+                return { ok: true, error: null };
+              }
+            }
           }
           // Every control was activated (or Enter was) and the draft is still
           // there: waiting out the deadline cannot change that, so report now.
           // A control that was never reachable keeps the loop polling.
-          if (enterTried && activated) break;
+          if (activated || enterTried) break;
           await new Promise((resolve) => setTimeout(resolve, SEND_POLL_MS));
         }
         // Nothing cleared the composer: report it honestly instead of leaving
-        // the draft silently unsent.
+        // the draft silently unsent. The draft is still there and sending it
+        // again cannot duplicate it, so the caller may retry this one; a
+        // missing control is a provider problem that a retry cannot fix.
         const live = findEditor(editorSelector);
         if (live && editorText(live).trim()) {
-          return { ok: false, error: 'Composer did not submit' };
+          return { ok: false, error: 'Composer did not submit', retryable: true };
         }
         return { ok: false, error: 'Send button not found' };
+      },
+
+      // Whether the page already shows `text` as a user turn. Providers whose
+      // backend keeps no conversation state replay the whole transcript in
+      // front of every message, so the rendered user turn holds the message the
+      // replay wrapped — compared the way every other transcript read compares
+      // it, through replayMessage, so a landed message cannot look absent.
+      // The tail is what fitReplayHistory never clips.
+      // A provider that keeps its own history can still answer: it declares the
+      // transcript and user turns directly, and then reading them says nothing
+      // about replaying (getTranscript and buildPrompt read only the replay*
+      // keys). That matters on a host which gives a fresh chat its own URL only
+      // once the first message is sent, because the conversation id changes
+      // exactly when the confirmation is needed and "unknown" then costs the
+      // result.
+      // `false` is "not there", `null` is "this provider cannot tell": the
+      // caller must never read unknown as absent and send a result twice.
+      hasUserTurn(text) {
+        const turnSelector = transcriptTurnSelector || userTurnSelector || replayTurnSelector;
+        const userSelector = userTurnSelector || replayUserTurnSelector;
+        if (!turnSelector || !userSelector) return null;
+        const textSelector = userTurnTextSelector || replayUserTextSelector;
+        const whole = normalizedText(protocol.replayMessage(String(text || '')));
+        if (!whole) return null;
+        const needle = whole.slice(-HAS_USER_TURN_TAIL_CHARS);
+        for (const turn of outermostElements(document.querySelectorAll(turnSelector))) {
+          if (!turn.matches?.(userSelector)) continue;
+          const shown = transcriptTurnText(turn, textSelector);
+          if (normalizedText(shown).includes(needle)) return true;
+        }
+        return false;
       },
     };
   }

@@ -36,7 +36,7 @@ Adapters live in `extension/adapters/`:
 | ChatGPT | `#prompt-textarea`, `#mobile-composer-prompt`, `[data-composer-input]` | `button[type="submit"]` or primary-action icon | `data-turn` / `data-markdown-text-style`; logged-out fallback reads code blocks containing `<shell_call>` |
 | DeepSeek | `textarea[name="search"]` | `div[role="button"].ds-button--primary` | Prompt handed off from `www.deepseek.com` through the URL fragment |
 | Copilot | Lexical `contenteditable` (`data-lexical-editor="true"`) | `div[data-composer-send-slot]` on the cloud shell | `data-message-id`; user turns never executed |
-| Claude | Not verified | Not verified | Stub |
+| Claude | tiptap/ProseMirror `div[data-testid="chat-input"][contenteditable="true"]` inside `[data-cds-part="composer-card"]` | `[data-cds-part="send-slot"] button` (native `disabled`, glyph is a span so the icon search misses it) | `[data-testid="assistant-message"]`; signed by `data-turn-key` because the transcript is virtualized, and `data-is-streaming` is the streaming flag |
 
 > [!IMPORTANT]
 > Copilot renders one code block as two sibling elements: a hidden plaintext copy and the visible block. Hidden duplicates are dropped. Two *visible* identical commands still count as two calls.
@@ -54,6 +54,21 @@ through `adapter.buildPrompt`, which prepends the turns read from the page.
   with `protocol.replayMessage`, so a replayed turn is never replayed twice.
 - `protocol.fitReplayHistory` caps a turn and the whole transcript: the first prompt stays, the
   newest turns win, and the pasted prompt stays within what a Quill composer renders reliably.
+
+### Delivery confirmation
+
+`hasUserTurn` answers whether a result the extension sent is now a user turn on the page, which is
+what lets an unconfirmed send be retried once instead of dropped. It reads `userTurnSelector` and
+`userTurnTextSelector` (optionally narrowed by `transcriptTurnSelector`) first and falls back to the
+replay keys, so a provider that keeps its own history (Claude) can confirm a delivery without
+replaying it — `buildPrompt` and `getTranscript` read only the `replay*` keys.
+
+### Response keys
+
+`responseKey` builds a signature from the provider's own per-message attribute, declared as
+`responseKeyAttribute` (default `data-message-id`; Claude uses `data-turn-key`). A virtualized
+transcript unmounts old turns and shifts array positions, so the index is only the fallback for a
+build whose turns carry no id.
 
 ---
 

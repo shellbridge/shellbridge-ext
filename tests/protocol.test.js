@@ -388,6 +388,32 @@ test('goalCheckDue waits for a full idle period and for nothing else to be runni
   }
 });
 
+// A result whose send was not confirmed is confirmed from the transcript, never
+// guessed: a provider that cannot tell must not receive the same result twice.
+test('retryDelivery decides from the transcript and never duplicates a result', () => {
+  const base = { streaming: false, attempts: 0, maxAttempts: 1, confirmed: true };
+  const decide = (overrides) => CORE.retryDelivery({ ...base, ...overrides });
+
+  // The message is a user turn now: it landed, whatever the composer said.
+  assert.equal(decide({ landed: true }), 'done');
+  assert.equal(decide({ landed: true, attempts: 1 }), 'done');
+
+  // A provider that cannot tell is never retried, at any stage.
+  assert.equal(decide({ landed: null }), 'give-up');
+  assert.equal(decide({ landed: null, attempts: 1 }), 'give-up');
+
+  // A running stream keeps the queue waiting; it may still land it.
+  assert.equal(decide({ landed: false, streaming: true }), 'wait');
+
+  // The first negative check is only a suspicion: another tick must agree
+  // before the result is sent a second time.
+  assert.equal(decide({ landed: false, confirmed: false }), 'wait');
+  assert.equal(decide({ landed: false }), 'retry');
+
+  // One retry only: a second unconfirmed send is reported failed.
+  assert.equal(decide({ landed: false, attempts: 1 }), 'give-up');
+});
+
 test('buildGoalCheck names the goal and asks for a finish or a clear', () => {
   const text = CORE.buildGoalCheck('ship the parser');
   assert.match(text, /ship the parser/);

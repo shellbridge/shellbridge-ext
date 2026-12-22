@@ -46,7 +46,7 @@ flowchart LR
 | ChatGPT | `chatgpt.com` | License | Implemented |
 | DeepSeek | `chat.deepseek.com` | License | Implemented |
 | Copilot | `copilot.com`, `copilot.cloud.microsoft` | License | Implemented |
-| Claude | `claude.ai` | License | Stub, selectors not verified |
+| Claude | `claude.ai` | License | Implemented |
 
 > [!NOTE]
 > Only Gemini is free. Every other provider needs an activated license before the daemon runs its commands.
@@ -168,7 +168,7 @@ Every write and send is checked, not assumed.
 
 | Area | Guarantee |
 | --- | --- |
-| Send | The click is a full pointer/mouse/click sequence. Success is reported only once the composer empties. Otherwise the panel shows *Composer did not submit*. |
+| Send | The click is a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a long replayed transcript gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. |
 | Paste | The result must appear **exactly once** in the composer (whitespace ignored). A doubled write is cleared and rewritten through another channel, or reported as an error. A doubled `<shell_result>` is never sent. |
 | Execution | A `shell_call` runs only after the set of pending calls is unchanged across **two scans**. |
 | Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. |
@@ -189,7 +189,7 @@ Every write and send is checked, not assumed.
 | Test Connection says the host is missing | Run `ShellBridge.exe` (Windows) or `shellbridge install` (Linux, macOS), then test again. |
 | Status dot is red | The daemon is not reachable. Check the install with `shellbridge status`. |
 | Status dot is grey | ShellBridge is OFF. Turn it ON. |
-| *Composer did not submit* | The send was not confirmed, because the composer did not empty. |
+| *Composer did not submit* | The result did not reach the chat: the composer did not empty, the provider did not start generating, and the result was not found as a user turn — then one retry also failed. Reload the page and let the model continue; the command is not run again. |
 | *Reload this page to reconnect* | The tab is stale after a reload or update. Reload the page. |
 | Command is blocked | Choose **Deny**, **Whitelist This Path**, or **Approve & Run**. |
 | A whitelisted path stopped working | Whitelisted paths expire after 15 days unused. Add the path again from the popup. |
@@ -202,7 +202,7 @@ Every write and send is checked, not assumed.
 No HTTP requests. It has no loopback host permission. It reaches the daemon through native messaging.
 
 **Which providers work?**
-Gemini (free), ChatGPT, DeepSeek and Copilot (license required). Claude is a stub: its selectors are not verified.
+Gemini (free), ChatGPT, DeepSeek, Copilot and Claude (license required).
 
 **What does the model see about my machine?**
 On the first prompt, an `<environment>` block with OS, arch, shell, workspace and user. It is left out when the daemon is unreachable.

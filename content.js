@@ -185,10 +185,15 @@
     clearInterval(healthTimer);
     clearInterval(goalTimer);
     clearInterval(runningTicker);
+    clearTimeout(deliveryTimer);
     debounceTimer = null;
     healthTimer = null;
     goalTimer = null;
     runningTicker = null;
+    deliveryTimer = null;
+    // A dead instance cannot confirm a delivery; its placeholder entries stay
+    // recorded as 'pending_delivery', which never re-offers the call.
+    pendingDeliveries.length = 0;
     observer?.disconnect();
     observer = null;
     try {
@@ -393,15 +398,172 @@
   // newest message (the signed-out Gemini chat) gets the whole conversation
   // replayed in front of it; every other provider receives `text` unchanged.
   // The transcript is read here, at send time, so it includes the reply the
-  // result is answering.
-  function sendToChat(text) {
-    return adapter.insertAndSend(adapter.buildPrompt(text));
+  // result is answering. The built prompt is returned so a retry re-sends
+  // exactly the message a first attempt may have delivered.
+  async function sendToChat(text) {
+    const prompt = adapter.buildPrompt(text);
+    return { ...(await adapter.insertAndSend(prompt)), prompt };
   }
 
+  // A delivery whose send could not be confirmed is not reported as a failure:
+  // the retry below decides from the transcript whether the message landed, so
+  // a recovered send never leaves a red status behind. Any other failure is
+  // final and says so.
   async function deliverResult(text) {
     const sent = await sendToChat(text);
-    if (!sent.ok) setStatus(`Error: ${sent.error}`);
+    if (!sent.ok && !sent.retryable) setStatus(`Error: ${sent.error}`);
     return sent;
+  }
+
+  // How long a second negative transcript check waits, so a turn that is still
+  // rendering when the first check ran is not read as absent.
+  const DELIVERY_RECHECK_MS = 1200;
+
+  // Results whose send was not confirmed, oldest first. Each entry holds the
+  // prompt that was sent, so a retry re-sends the identical message.
+  const pendingDeliveries = [];
+  let deliveryTimer = null;
+  let deliveryBusy = false;
+
+  // One self-rescheduling timer, not an interval: the queue is empty most of the
+  // time, and a retry waits on work already in flight.
+  function scheduleDeliveryRetry(delay) {
+    if (dead) return;
+    clearTimeout(deliveryTimer);
+    deliveryTimer = setTimeout(deliveryRetryTick, delay);
+  }
+
+  function settleDelivery(entry, status) {
+    // Refresh the stored entry: the delivery status replaces the placeholder,
+    // and `at` moves forward so pruning cannot drop a row this retry still owns.
+    recordExecuted(entry.conversationId, entry.signature, status);
+  }
+
+  // Kept as its own function so each recheck can re-run it.
+  function deliveryHolds(entry) {
+    return (
+      !dead &&
+      state.enabled &&
+      !inFlight &&
+      !approvalResolve &&
+      !adapter.isStreaming() &&
+      pendingDeliveries.includes(entry)
+    );
+  }
+
+  async function deliveryRetryTick() {
+    deliveryTimer = null;
+    if (dead || deliveryBusy || !pendingDeliveries.length) return;
+    if (!contextAlive()) {
+      markDead();
+      return;
+    }
+    const entry = pendingDeliveries[0];
+    // Waiting is normal: a streaming reply means the model is answering the
+    // message, and an in-flight command or approval owns the loop.
+    if (!deliveryHolds(entry)) {
+      scheduleDeliveryRetry(1000);
+      return;
+    }
+    const landed = adapter.hasUserTurn(entry.prompt);
+    // The page may have moved to another conversation (a first message opens
+    // its own URL). Its transcript can still prove the message landed, but
+    // nothing may be re-pasted into a chat the result was not addressed to.
+    const sameConversation = adapter.getConversationId() === entry.conversationId;
+    const decision = sameConversation
+      ? protocol.retryDelivery({
+        landed,
+        streaming: adapter.isStreaming(),
+        attempts: entry.attempts,
+        maxAttempts: 1,
+        confirmed: entry.confirmed,
+      })
+      : landed === true
+        ? 'done'
+        : 'give-up';
+    if (decision === 'wait') {
+      if (landed === false) entry.confirmed = true;
+      scheduleDeliveryRetry(DELIVERY_RECHECK_MS);
+      return;
+    }
+    if (decision === 'done') {
+      pendingDeliveries.shift();
+      settleDelivery(entry, entry.replyStatus);
+      // The false error a retryable failure left behind is cleared here.
+      setStatus('Idle');
+      if (pendingDeliveries.length) scheduleDeliveryRetry(0);
+      return;
+    }
+    if (decision === 'give-up') {
+      pendingDeliveries.shift();
+      settleDelivery(entry, 'failed');
+      // Final either way: the provider cannot tell (the composer still holding
+      // the draft is the only evidence, and it says failure), the retry failed
+      // too, or the page has left the conversation the result belongs to.
+      setStatus(sameConversation ? 'Error: Composer did not submit' : 'Error: Conversation changed');
+      if (pendingDeliveries.length) scheduleDeliveryRetry(0);
+      return;
+    }
+    // decision === 'retry' — one attempt on the same prompt.
+    entry.attempts += 1;
+    setStatus('Retrying…');
+    deliveryBusy = true;
+    let sent;
+    try {
+      sent = await adapter.insertAndSend(entry.prompt);
+    } catch (error) {
+      sent = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      deliveryBusy = false;
+    }
+    // The page may have gone away under the attempt, and releaseWork empties
+    // the queue: the entry stays recorded as 'pending_delivery', which never
+    // re-offers the call, and there is nothing left to settle here.
+    const index = pendingDeliveries.indexOf(entry);
+    if (index === -1) return;
+    pendingDeliveries.splice(index, 1);
+    settleDelivery(entry, sent.ok ? entry.replyStatus : 'failed');
+    setStatus(sent.ok ? 'Idle' : `Error: ${sent.error || 'Composer did not submit'}`);
+    if (pendingDeliveries.length) scheduleDeliveryRetry(0);
+  }
+
+  // Queues a retryable delivery. The signature is already recorded, so the scan
+  // never re-offers the call; this queue is the only thing allowed to deliver
+  // it again.
+  function queueDelivery(entry) {
+    const signature = entry.signature;
+    const existing = pendingDeliveries.find(
+      (queued) => queued.conversationId === entry.conversationId && queued.signature === signature,
+    );
+    if (existing) return;
+    pendingDeliveries.push(entry);
+    // The queue owns the status from here until it resolves: a send that may
+    // still be confirmed must not keep showing the "Idle" the command set.
+    setStatus('Retrying…');
+    scheduleDeliveryRetry(0);
+  }
+
+  // Sends one result and records what became of it. An unconfirmed send is
+  // recorded as 'pending_delivery' — recorded all the same, so the scan never
+  // re-offers the call — and handed to the retry queue, which either confirms
+  // it from the transcript or sends it one more time.
+  async function deliverAndRecord(text, { conversationId, signature, replyStatus }) {
+    const sent = await deliverResult(text);
+    if (sent.ok) {
+      recordExecuted(conversationId, signature, replyStatus);
+    } else if (sent.retryable) {
+      recordExecuted(conversationId, signature, 'pending_delivery');
+      queueDelivery({
+        conversationId,
+        signature,
+        prompt: sent.prompt,
+        replyStatus,
+        attempts: 0,
+        confirmed: false,
+      });
+    } else {
+      recordExecuted(conversationId, signature, 'failed');
+    }
   }
 
   // Sets or clears the conversation goal. Returns what the model reads back.
@@ -544,8 +706,11 @@
       if (dead || !reply) return;
       // The id is recorded before delivery: if the send fails, the same id must still not run again.
       if (candidate.id !== null) recordExecuted(conversationId, idKey(candidate.id), reply.status);
-      const sent = await deliverResult(protocol.formatShellResult(reply.exitCode, reply.output, candidate.id));
-      recordExecuted(conversationId, candidate.signature, sent.ok ? reply.status : 'failed');
+      await deliverAndRecord(protocol.formatShellResult(reply.exitCode, reply.output, candidate.id), {
+        conversationId,
+        signature: candidate.signature,
+        replyStatus: reply.status,
+      });
       touchActivity();
     } catch (error) {
       daemonConnected = false;
@@ -555,8 +720,11 @@
       // If the context died, deliverResult cannot work and the call must stay
       // unrecorded so it is retried after the page or extension reloads.
       if (!dead && contextAlive()) {
-        const sent = await deliverResult(protocol.formatShellResult(1, output, candidate.id));
-        recordExecuted(conversationId, candidate.signature, sent.ok ? 'error' : 'failed');
+        await deliverAndRecord(protocol.formatShellResult(1, output, candidate.id), {
+          conversationId,
+          signature: candidate.signature,
+          replyStatus: 'error',
+        });
       }
     } finally {
       hideRunning();
@@ -605,7 +773,17 @@
   // spinners churning in the assistant bubble — so a scan would never fire.
   function scheduleScan(delay = SCAN_DEBOUNCE_MS) {
     if (dead || debounceTimer !== null) return;
-    debounceTimer = setTimeout(processPending, delay);
+    debounceTimer = setTimeout(scanGuard, delay);
+  }
+
+  // A retry owns the composer while it runs, so the scan is deferred rather
+  // than allowed to paste a result into a draft that is being written.
+  function scanGuard() {
+    if (deliveryBusy) {
+      scheduleScan(1000);
+      return;
+    }
+    processPending();
   }
 
   function observe() {
