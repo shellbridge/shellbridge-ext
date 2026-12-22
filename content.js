@@ -389,8 +389,17 @@
     return { settled, pending };
   }
 
+  // Sends one message into the chat. A provider whose backend forwards only the
+  // newest message (the signed-out Gemini chat) gets the whole conversation
+  // replayed in front of it; every other provider receives `text` unchanged.
+  // The transcript is read here, at send time, so it includes the reply the
+  // result is answering.
+  function sendToChat(text) {
+    return adapter.insertAndSend(adapter.buildPrompt(text));
+  }
+
   async function deliverResult(text) {
-    const sent = await adapter.insertAndSend(text);
+    const sent = await sendToChat(text);
     if (!sent.ok) setStatus(`Error: ${sent.error}`);
     return sent;
   }
@@ -579,7 +588,7 @@
       const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: adapter.getConversationId() });
       if (dead) return;
       if (goal?.ok && goal.set) {
-        const sent = await adapter.insertAndSend(protocol.buildGoalCheck(goal.goal));
+        const sent = await sendToChat(protocol.buildGoalCheck(goal.goal));
         if (!sent.ok) setStatus(`Error: ${sent.error}`);
       }
     } catch {
@@ -701,7 +710,7 @@
       window.location.href = url;
       return { ok: true, handedOff: true, url };
     }
-    const sent = await adapter.insertAndSend(built.text);
+    const sent = await sendToChat(built.text);
     if (sent.ok) rememberUpdateCheck(built.checkedOn);
     return sent;
   }
@@ -779,7 +788,7 @@
         const handoff = takeHandoffPrompt();
         if (handoff) {
           setStatus('Sending…');
-          adapter.insertAndSend(handoff).then((sent) => {
+          sendToChat(handoff).then((sent) => {
             if (dead) return;
             setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
           });

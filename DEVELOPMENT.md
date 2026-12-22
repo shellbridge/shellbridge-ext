@@ -32,6 +32,7 @@ Adapters live in `extension/adapters/`:
 
 | Provider | Composer | Send control | Responses |
 | --- | --- | --- | --- |
+| Gemini | `rich-textarea .ql-editor[contenteditable="true"]` | `button.send-button`, localized `aria-label` | `model-response`; signed-out chats also get the whole transcript replayed (`user-query` / `model-response`) |
 | ChatGPT | `#prompt-textarea`, `#mobile-composer-prompt`, `[data-composer-input]` | `button[type="submit"]` or primary-action icon | `data-turn` / `data-markdown-text-style`; logged-out fallback reads code blocks containing `<shell_call>` |
 | DeepSeek | `textarea[name="search"]` | `div[role="button"].ds-button--primary` | Prompt handed off from `www.deepseek.com` through the URL fragment |
 | Copilot | Lexical `contenteditable` (`data-lexical-editor="true"`) | `div[data-composer-send-slot]` on the cloud shell | `data-message-id`; user turns never executed |
@@ -39,6 +40,20 @@ Adapters live in `extension/adapters/`:
 
 > [!IMPORTANT]
 > Copilot renders one code block as two sibling elements: a hidden plaintext copy and the visible block. Hidden duplicates are dropped. Two *visible* identical commands still count as two calls.
+
+### History replay
+
+An adapter opts in with `replayTurnSelector` (plus `replayUserTurnSelector` and the text
+selectors). Only the signed-out Gemini chat does: its backend forwards just the newest message, so
+the model would lose the task the moment a result came back. `content.js` sends every message
+through `adapter.buildPrompt`, which prepends the turns read from the page.
+
+- `replayWhenSelector` gates the replay to the signed-out page (`a[aria-label="Sign in" i]`); a
+  signed-in chat keeps its own history and must not receive copies of it.
+- The new message is fenced in `[shellbridge message]` … `[/shellbridge message]` and read back out
+  with `protocol.replayMessage`, so a replayed turn is never replayed twice.
+- `protocol.fitReplayHistory` caps a turn and the whole transcript: the first prompt stays, the
+  newest turns win, and the pasted prompt stays within what a Quill composer renders reliably.
 
 ---
 

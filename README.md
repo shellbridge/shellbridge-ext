@@ -50,6 +50,10 @@ flowchart LR
 
 > [!NOTE]
 > Only Gemini is free. Every other provider needs an activated license before the daemon runs its commands.
+>
+> **Signed-out Gemini** does not send the conversation to the model: each request carries only the newest
+> message. ShellBridge therefore replays the whole transcript in front of every message it sends there, so the
+> model keeps the task across the results it receives. The signed-in chat has its own history and is left alone.
 
 ---
 
@@ -171,6 +175,7 @@ Every write and send is checked, not assumed.
 | Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set and the chat has been idle for 20 s, a goal check asks the model to finish or clear it. |
 | Running panel | While a command runs, a card shows the command, cwd, id, timeout and a live elapsed time. |
 | Scan loop | Leading-edge debounced, so a continuously mutating page cannot starve it. |
+| History replay | On the signed-out Gemini chat, the whole conversation is sent with every message. Each `shellbridge message` is fenced, so a replayed turn is unwrapped before the next replay and the transcript grows linearly. The first prompt is kept and the newest turns win when a long chat is clipped. |
 | Environment | The first prompt gets an `<environment>` block: OS, arch, shell, workspace, user. Omitted when the daemon is unreachable. |
 | Status dot | Reports the **daemon**, not the toggle. Green = reachable, red = not, grey = OFF. |
 | Orphaned tabs | After reload or update, content scripts are re-injected into open provider tabs. A stale tab shows *Reload this page to reconnect*. |

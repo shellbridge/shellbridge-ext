@@ -132,6 +132,31 @@
     }
   }
 
+  // One transcript turn's text. A provider declares the node that holds the
+  // message when the turn element wraps more than the text (controls, labels,
+  // an attachment strip), because reading the turn itself would replay them.
+  function transcriptTurnText(turn, textSelector) {
+    const node = textSelector ? turn.querySelector?.(textSelector) : null;
+    return String((node || turn).textContent || '').trim();
+  }
+
+  // The conversation so far, in document order, as the model should read it.
+  // A turn the extension sent carries the replay fence of the request that
+  // produced it; it is unwrapped back to the message it actually held, because
+  // keeping the fence would nest every earlier replay inside the next one and
+  // grow the transcript quadratically instead of linearly.
+  function transcriptTurns({ turnSelector, userTurnSelector, userTextSelector, assistantTextSelector }) {
+    if (!turnSelector) return [];
+    const turns = [];
+    for (const turn of outermostElements(document.querySelectorAll(turnSelector))) {
+      const isUser = Boolean(userTurnSelector && turn.matches?.(userTurnSelector));
+      const text = transcriptTurnText(turn, isUser ? userTextSelector : assistantTextSelector);
+      if (!text) continue;
+      turns.push({ role: isUser ? 'user' : 'assistant', text: isUser ? protocol.replayMessage(text) : text });
+    }
+    return turns;
+  }
+
   function findEditor(selector) {
     const editors = Array.from(document.querySelectorAll(selector));
     return editors.find(isVisible) || editors[0] || null;
@@ -306,6 +331,17 @@
   // A framework may accept a write and paint it many frames later, so this must
   // cover observed render latency, not just the dispatch.
   const INSERT_SETTLE_MS = 400;
+  // A replayed conversation can be tens of kilobytes, and Quill renders a paste
+  // of that size slower than a one-line result. The settle window therefore
+  // grows with the payload, capped so a composer that ignores the write is still
+  // reported within a few seconds instead of stalling the loop.
+  const INSERT_SETTLE_CHARS_PER_MS = 20;
+  const INSERT_SETTLE_MAX_MS = 4000;
+
+  function insertSettleMs(payload) {
+    const scaled = INSERT_SETTLE_MS + Math.floor(String(payload || '').length / INSERT_SETTLE_CHARS_PER_MS);
+    return Math.min(scaled, INSERT_SETTLE_MAX_MS);
+  }
   // A draft that has landed must still read as one copy this long afterwards,
   // so a framework that replays its model over the DOM cannot double it once
   // the insert has reported success.
@@ -416,18 +452,19 @@
   // never sent.
   async function insertIntoEditable(editor, text) {
     const payload = String(text);
+    const settleMs = insertSettleMs(payload);
     clearEditable(editor);
     editor.focus();
     selectContents(editor, true);
     // A stale draft in the model would be sent along with the result, so the
     // insert waits until the clear has actually landed.
-    await waitForCopies(editor, payload, 0, INSERT_SETTLE_MS);
+    await waitForCopies(editor, payload, 0, settleMs);
 
     // Each channel runs only while the composer is empty. Once one of them has
     // produced exactly one copy the others are skipped entirely, so no build can
     // receive two writes by being merely slow.
     pasteText(editor, payload);
-    if (await waitForCopies(editor, payload, 1, INSERT_SETTLE_MS)) {
+    if (await waitForCopies(editor, payload, 1, settleMs)) {
       if (await waitForStableCopies(editor, payload, 1)) return true;
       return recoverDraft(editor, payload);
     }
@@ -436,7 +473,7 @@
 
     if (typeof document.execCommand === 'function') {
       document.execCommand('insertText', false, payload);
-      if (await waitForCopies(editor, payload, 1, INSERT_SETTLE_MS)) {
+      if (await waitForCopies(editor, payload, 1, settleMs)) {
         if (await waitForStableCopies(editor, payload, 1)) return true;
         return recoverDraft(editor, payload);
       }
@@ -455,7 +492,7 @@
     });
     editor.replaceChildren(...nodes);
     editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
-    if (await waitForCopies(editor, payload, 1, INSERT_SETTLE_MS)) {
+    if (await waitForCopies(editor, payload, 1, settleMs)) {
       if (await waitForStableCopies(editor, payload, 1)) return true;
     }
     return recoverDraft(editor, payload);
@@ -467,16 +504,17 @@
   // once through the editing command instead. Passing or failing, the composer
   // is left either holding exactly one copy or empty: never two.
   async function recoverDraft(editor, payload) {
+    const settleMs = insertSettleMs(payload);
     clearEditable(editor);
-    await waitForCopies(editor, payload, 0, INSERT_SETTLE_MS);
+    await waitForCopies(editor, payload, 0, settleMs);
     if (typeof document.execCommand === 'function') {
       document.execCommand('insertText', false, payload);
     }
-    if (await waitForCopies(editor, payload, 1, INSERT_SETTLE_MS)) return true;
+    if (await waitForCopies(editor, payload, 1, settleMs)) return true;
     // Still doubled (or nothing landed): empty the composer so no partial or
     // doubled result is ever submitted, and let the caller report the failure.
     clearEditable(editor);
-    await waitForCopies(editor, payload, 0, INSERT_SETTLE_MS);
+    await waitForCopies(editor, payload, 0, settleMs);
     return false;
   }
 
@@ -520,6 +558,19 @@
       chatUrl,
       codeSelector = DEFAULT_CODE_SELECTOR,
       fallbackResponseSelector,
+      // Providers whose backend keeps no conversation state (the signed-out
+      // Gemini chat only forwards the newest message) receive the whole
+      // transcript with every request. A provider opts in by declaring the
+      // selectors of its tool call and reply text, and by the state in which
+      // the backend forgets: a provider that remembers must not get its own
+      // history replayed back as duplicates.
+      replayTurnSelector,
+      replayUserTurnSelector,
+      replayUserTextSelector,
+      replayAssistantTextSelector,
+      replayWhenSelector,
+      replayMaxChars,
+      replayTurnMaxChars,
       sessionScopedRoot = false,
       // Paths (after trailing-slash trimming) whose URL carries no conversation
       // identity. The empty string is the root path "/". Copilot keeps every
@@ -561,6 +612,31 @@
           if (!isDisabled(btn) && isVisible(btn)) return true;
         }
         return false;
+      },
+
+      // The conversation so far, for a provider whose backend only forwards the
+      // newest message. Empty unless the provider opts in and the page is in the
+      // state it declared: replaying to a session that keeps its own history
+      // would feed every earlier turn back to the model a second time.
+      getTranscript() {
+        if (!replayTurnSelector) return [];
+        if (replayWhenSelector && !document.querySelector(replayWhenSelector)) return [];
+        return transcriptTurns({
+          turnSelector: replayTurnSelector,
+          userTurnSelector: replayUserTurnSelector,
+          userTextSelector: config.replayUserTextSelector,
+          assistantTextSelector: config.replayAssistantTextSelector,
+        });
+      },
+
+      // The message to put in the composer: the transcript followed by `text`,
+      // or `text` itself for a provider that keeps its own conversation state.
+      buildPrompt(text) {
+        if (!replayTurnSelector) return String(text || '');
+        return protocol.buildReplayPrompt(this.getTranscript(), text, {
+          maxChars: replayMaxChars,
+          turnMaxChars: replayTurnMaxChars,
+        });
       },
 
       // Never a union: if any tagged turn exists, only tagged turns are

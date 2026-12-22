@@ -1389,3 +1389,157 @@ test('a goal quoting the placeholder body is not a call', () => {
   const calls = adapter.findShellCalls(copilotResponse(callNode('<shell_goal id="1" action="set">goal text</shell_goal>')));
   assert.equal(calls.length, 0);
 });
+
+// The signed-out Gemini chat forwards only the newest message to the model, so
+// the adapter replays the conversation. Turns are <user-query> and
+// <model-response>; the user turn's text sits in <user-query-content>, the
+// reply's in <message-content>.
+function geminiTurn(tag, text, { textSelector = 'message-content' } = {}) {
+  const content = { textContent: text };
+  const turn = {
+    textContent: `controls ${text}`,
+    isConnected: true,
+    matches: (selector) => selector === tag,
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    contains: (node) => node === turn || node === content,
+    // The adapter declares its text selectors as lists ("message-content,
+    // .markdown"), so the fake matches on membership rather than equality.
+    querySelector: (selector) => (selector.split(',').map((part) => part.trim()).includes(textSelector) ? content : null),
+    querySelectorAll: () => [],
+  };
+  return turn;
+}
+
+// A page with a signed-in entry point (so replay is on) and the given turns.
+function geminiPage({ turns = [], signedOut = true } = {}) {
+  const signIn = { aria: 'Sign in', isConnected: true, getBoundingClientRect: () => ({ width: 40, height: 20 }) };
+  return {
+    querySelectorAll(selector) {
+      if (selector === 'user-query, model-response') return turns;
+      return [];
+    },
+    querySelector(selector) {
+      if (selector.includes('Sign in')) return signedOut ? signIn : null;
+      return null;
+    },
+  };
+}
+
+test('the gemini adapter replays the transcript on the signed-out chat', () => {
+  const turns = [
+    geminiTurn('user-query', 'set the goal and run it', { textSelector: 'user-query-content' }),
+    geminiTurn('model-response', '<shell_call id="1" cwd=".">pwd</shell_call>'),
+    geminiTurn('user-query', '<shell_result id="1" exit_code="0">/home/me</shell_result>', {
+      textSelector: 'user-query-content',
+    }),
+  ];
+  const { adapter } = loadForDocument('gemini', geminiPage({ turns }));
+
+  const transcript = JSON.parse(JSON.stringify(adapter.getTranscript()));
+  assert.deepEqual(transcript, [
+    { role: 'user', text: 'set the goal and run it' },
+    { role: 'assistant', text: '<shell_call id="1" cwd=".">pwd</shell_call>' },
+    { role: 'user', text: '<shell_result id="1" exit_code="0">/home/me</shell_result>' },
+  ]);
+
+  const prompt = adapter.buildPrompt('<shell_result id="2" exit_code="0">next</shell_result>');
+  assert.match(prompt, /\[shellbridge history\]/);
+  assert.match(prompt, /set the goal and run it/);
+  assert.match(prompt, /\[shellbridge message\]\n<shell_result id="2" exit_code="0">next<\/shell_result>/);
+});
+
+// The signed-in chat keeps the conversation itself; replaying to it would feed
+// every earlier turn back to the model as a duplicate.
+test('the gemini adapter does not replay while signed in', () => {
+  const turns = [geminiTurn('user-query', 'earlier', { textSelector: 'user-query-content' })];
+  const { adapter } = loadForDocument('gemini', geminiPage({ turns, signedOut: false }));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(adapter.getTranscript())), []);
+  assert.equal(adapter.buildPrompt('hello'), 'hello');
+});
+
+// A user turn the extension itself sent carries the fence of that request; it
+// must be unwrapped, or every replay would nest the previous one.
+test('a replayed user turn is unwrapped before the next replay', () => {
+  const sent = [
+    '[shellbridge history]',
+    '[user]',
+    'first',
+    '[/user]',
+    '[/shellbridge history]',
+    '',
+    '[shellbridge message]',
+    '<shell_result id="1" exit_code="0">ok</shell_result>',
+    '[/shellbridge message]',
+  ].join('\n');
+  const turns = [geminiTurn('user-query', sent, { textSelector: 'user-query-content' })];
+  const { adapter } = loadForDocument('gemini', geminiPage({ turns }));
+
+  const transcript = JSON.parse(JSON.stringify(adapter.getTranscript()));
+  assert.deepEqual(transcript, [{ role: 'user', text: '<shell_result id="1" exit_code="0">ok</shell_result>' }]);
+
+  const prompt = adapter.buildPrompt('next');
+  assert.equal(prompt.match(/\[shellbridge history\]/g).length, 1);
+});
+
+// Only Gemini replays: the providers whose backend keeps the conversation must
+// receive the message exactly as before.
+test('only gemini opts into history replay', () => {
+  assert.ok(loadConfig('gemini').replayTurnSelector);
+  assert.equal(loadConfig('gemini').replayWhenSelector.includes('Sign in'), true);
+  for (const provider of ['chatgpt', 'claude', 'deepseek', 'copilot']) {
+    assert.equal(loadConfig(provider).replayTurnSelector, undefined, provider);
+    const { adapter } = loadForDocument(provider, documentFor({}));
+    assert.equal(adapter.buildPrompt('text'), 'text', provider);
+  }
+});
+
+// A replayed conversation is tens of kilobytes and a framework paints it later
+// than a one-line result. The insert must still report success instead of
+// abandoning the paste and falling through to a second write channel.
+test('a large replayed prompt that paints late is written once and accepted', async () => {
+  const editor = new EditableElement();
+  const writes = [];
+  const dom = editableDom(editor, {
+    handlers: {
+      paste: (event) => {
+        const payload = event.clipboardData.getData('text/plain');
+        writes.push(payload.length);
+        // 20 KB of text takes Quill far longer than a one-line result.
+        setTimeout(() => editor.write(payload), 1200);
+      },
+    },
+  });
+
+  const turns = Array.from({ length: 40 }, (_, index) => ({
+    role: index % 2 ? 'assistant' : 'user',
+    text: `<shell_result id="${index}" exit_code="0">${'x'.repeat(400)}</shell_result>`,
+  }));
+  const { adapter, sandbox } = loadAdapterInSandbox('gemini', dom.sandbox);
+  // The page is the signed-out chat: the sign-in entry point is present, and
+  // the turn query returns the transcript in place of the editor query.
+  sandbox.document.querySelector = (selector) =>
+    selector.includes('Sign in') ? { isConnected: true, getBoundingClientRect: () => ({ width: 40, height: 20 }) } : null;
+  const turnsQuery = sandbox.document.querySelectorAll;
+  sandbox.document.querySelectorAll = (selector) =>
+    selector === 'user-query, model-response'
+      ? turns.map((turn) => ({
+          isConnected: true,
+          matches: (name) => name === (turn.role === 'user' ? 'user-query' : 'model-response'),
+          getBoundingClientRect: () => ({ width: 600, height: 80 }),
+          contains: () => false,
+          querySelector: () => ({ textContent: turn.text }),
+          querySelectorAll: () => [],
+        }))
+      : selector.includes('ql-editor')
+        ? [editor]
+        : turnsQuery(selector);
+
+  const prompt = adapter.buildPrompt('next');
+  assert.ok(prompt.length > 15000);
+  const written = await adapter.insertDraft(prompt);
+
+  assert.equal(written, true);
+  assert.equal(writes.length, 1);
+  assert.equal(editor.lastText, prompt);
+});

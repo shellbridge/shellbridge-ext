@@ -242,6 +242,94 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return `${open}>\n${fence}text\n${safeOutput}\n${fence}\n</shell_result>`;
   }
 
+  // A provider whose backend keeps no conversation state receives the whole
+  // transcript on every request. The new message is fenced so the next replay
+  // can tell the actual message apart from the history that carried it: without
+  // the fence every replay would nest the previous one and the transcript would
+  // grow quadratically instead of linearly. The markers are plain bracketed
+  // lines rather than XML tags because the turn is read back from the page
+  // later: a chat renderer that treats the message as HTML or Markdown may drop
+  // or reformat angle brackets, but it cannot lose `[shellbridge message]`.
+  const REPLAY_HISTORY_OPEN = '[shellbridge history]';
+  const REPLAY_HISTORY_CLOSE = '[/shellbridge history]';
+  const REPLAY_MESSAGE_OPEN = '[shellbridge message]';
+  const REPLAY_MESSAGE_CLOSE = '[/shellbridge message]';
+  // Long chats are clipped so the replayed prompt still fits a composer: one
+  // budget per turn and one for the whole transcript. The first user turn (the
+  // bootstrap prompt) is never dropped, and newer turns win over older ones,
+  // because the next call depends on the latest result, not on a stale one.
+  const REPLAY_TURN_MAX_CHARS = 12000;
+  const REPLAY_HISTORY_MAX_CHARS = 48000;
+
+  const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // The message a replayed user turn carried, without the history that was
+  // prepended to it. The newest fence wins: a turn the user typed (or the first
+  // prompt, which is sent before there is any history) has no fence and is
+  // returned unchanged.
+  function replayMessage(text) {
+    const source = String(text || '');
+    const pattern = new RegExp(
+      `${escapeRegExp(REPLAY_MESSAGE_OPEN)}([\\s\\S]*?)${escapeRegExp(REPLAY_MESSAGE_CLOSE)}`,
+      'g',
+    );
+    let message = null;
+    for (const match of source.matchAll(pattern)) message = match[1];
+    return (message === null ? source : message).trim();
+  }
+
+  function clipReplayTurn(text, max) {
+    const value = String(text || '').trim();
+    if (value.length <= max) return value;
+    return `${value.slice(0, max)}\n[truncated]`;
+  }
+
+  // Keeps the transcript inside the character budgets. When everything fits it
+  // is returned as-is; otherwise the first user turn and the newest turns that
+  // fit are kept, and turns older than the cut are dropped whole rather than
+  // half-rendered.
+  function fitReplayHistory(turns, maxChars = REPLAY_HISTORY_MAX_CHARS, turnMaxChars = REPLAY_TURN_MAX_CHARS) {
+    const list = (Array.isArray(turns) ? turns : [])
+      .map((turn) => ({
+        role: turn && turn.role === 'assistant' ? 'assistant' : 'user',
+        text: clipReplayTurn(turn && turn.text, turnMaxChars),
+      }))
+      .filter((turn) => turn.text);
+    const size = (items) => items.reduce((sum, turn) => sum + turn.text.length, 0);
+    if (size(list) <= maxChars) return list;
+    const head = list.length && list[0].role === 'user' ? [list[0]] : [];
+    let used = size(head);
+    const kept = [];
+    for (let index = list.length - 1; index >= head.length; index -= 1) {
+      const turn = list[index];
+      if (used + turn.text.length > maxChars) break;
+      kept.unshift(turn);
+      used += turn.text.length;
+    }
+    return [...head, ...kept];
+  }
+
+  // The message to send: the conversation so far followed by the new message.
+  // Without history the text is returned untouched, so the first turn of a chat
+  // — and every turn of a provider that keeps its own state — is unchanged.
+  function buildReplayPrompt(turns, message, options = {}) {
+    const text = String(message || '');
+    const history = fitReplayHistory(turns, options.maxChars, options.turnMaxChars);
+    if (!history.length) return text;
+    return [
+      REPLAY_HISTORY_OPEN,
+      'This chat sends only the newest message to the model, so the conversation so far is replayed here.',
+      'Continue from the last turn. Do not repeat a call that already has a result below.',
+      '',
+      ...history.flatMap((turn) => [`[${turn.role}]`, turn.text, `[/${turn.role}]`, '']),
+      REPLAY_HISTORY_CLOSE,
+      '',
+      REPLAY_MESSAGE_OPEN,
+      text,
+      REPLAY_MESSAGE_CLOSE,
+    ].join('\n');
+  }
+
   // Idle time after which a goal check is sent while a goal is set.
   const GOAL_IDLE_MS = 20000;
 
@@ -432,6 +520,9 @@ For now, just cknowledge your role and await the user's instructions in one cons
     isPlaceholder,
     formatShellResult,
     escapeShellTags,
+    replayMessage,
+    fitReplayHistory,
+    buildReplayPrompt,
     goalCheckDue,
     buildGoalCheck,
     formatElapsed,
