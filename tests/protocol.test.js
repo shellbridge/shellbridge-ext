@@ -508,3 +508,13 @@ test('fitReplayHistory leaves a transcript that fits untouched', () => {
   ];
   assert.deepEqual(CORE.fitReplayHistory(turns), turns);
 });
+
+// A message that itself mentions the fence markers must unwrap to itself, not
+// be truncated at the first closing marker inside it.
+test('replayMessage survives a message that quotes the fence', () => {
+  const inner = 'explain [shellbridge message] and [/shellbridge message] to me';
+  const prompt = CORE.buildReplayPrompt([{ role: 'user', text: 'earlier' }], inner);
+  assert.equal(CORE.replayMessage(prompt), inner);
+  // A closing marker without an opening one is ordinary text.
+  assert.equal(CORE.replayMessage('a [/shellbridge message] b'), 'a [/shellbridge message] b');
+});

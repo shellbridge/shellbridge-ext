@@ -261,21 +261,19 @@ For now, just cknowledge your role and await the user's instructions in one cons
   const REPLAY_TURN_MAX_CHARS = 12000;
   const REPLAY_HISTORY_MAX_CHARS = 48000;
 
-  const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
   // The message a replayed user turn carried, without the history that was
-  // prepended to it. The newest fence wins: a turn the user typed (or the first
-  // prompt, which is sent before there is any history) has no fence and is
-  // returned unchanged.
+  // prepended to it. A replay always ends with its fence, so the unwrap is the
+  // outermost one: from the first opening marker to the last closing one. A
+  // message that itself quotes the markers therefore stays whole. A turn the
+  // user typed, or the first prompt, carries no fence and is returned unchanged.
   function replayMessage(text) {
-    const source = String(text || '');
-    const pattern = new RegExp(
-      `${escapeRegExp(REPLAY_MESSAGE_OPEN)}([\\s\\S]*?)${escapeRegExp(REPLAY_MESSAGE_CLOSE)}`,
-      'g',
-    );
-    let message = null;
-    for (const match of source.matchAll(pattern)) message = match[1];
-    return (message === null ? source : message).trim();
+    const source = String(text || '').trim();
+    if (!source.endsWith(REPLAY_MESSAGE_CLOSE)) return source;
+    const open = source.indexOf(REPLAY_MESSAGE_OPEN);
+    if (open === -1) return source;
+    const close = source.length - REPLAY_MESSAGE_CLOSE.length;
+    if (close <= open) return source;
+    return source.slice(open + REPLAY_MESSAGE_OPEN.length, close).trim();
   }
 
   function clipReplayTurn(text, max) {
