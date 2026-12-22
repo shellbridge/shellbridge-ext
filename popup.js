@@ -33,6 +33,7 @@ const whitelistPath = document.getElementById("whitelistPath");
 const whitelistAdd = document.getElementById("whitelistAdd");
 const whitelistBody = document.getElementById("whitelistBody");
 const toggleWhitelist = document.getElementById("toggleWhitelist");
+const versionText = document.getElementById("version");
 // Shared helpers (resolveCorePrompt, whitelist age, defaults) come from adapters/protocol.js, loaded before this file.
 const protocol = globalThis.ShellBridgeProtocol;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +45,8 @@ const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
 let isEnabled = false;
 
 buyLink.href = BUY_URL;
+// The version the browser loaded, which is the installed extension, not the newest published release.
+versionText.textContent = api.runtime.getManifest().version;
 
 function updateToggle() {
   toggle.checked = isEnabled;

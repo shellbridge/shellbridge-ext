@@ -215,6 +215,10 @@
         text-align: center;
         color: var(--grey);
       }
+      footer .version {
+        margin-top: 3px;
+        font-variant-numeric: tabular-nums;
+      }
       footer .links {
         display: flex;
         justify-content: center;
@@ -357,6 +361,7 @@
     <div id="status"></div>
     <footer>
       <div>Commands run locally · Nothing leaves your machine unapproved</div>
+      <div class="version">Version <span id="version"></span></div>
       <div class="links">
         <a href="https://shellbridge.dpax.fr" target="_blank" rel="noopener">shellbridge.dpax.fr</a>
         <span aria-hidden="true">·</span>

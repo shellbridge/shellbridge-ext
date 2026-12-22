@@ -12,6 +12,7 @@ const POPUP_HTML = fs.readFileSync(path.join(__dirname, '..', 'popup.html'), 'ut
 const POPUP_JS = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
 // popup.html loads this before popup.js; it provides the default core prompt and resolver.
 const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
+const MANIFEST = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
 
 // The site's release list, as served from DOWNLOAD_BASE/manifest.json.
 const DOWNLOAD_BASE = 'https://shellbridge.dpax.fr/downloads/';
@@ -32,7 +33,7 @@ const DOWNLOAD_ID = 7;
 // Every element the popup asks for, and the ids popup.html must therefore carry. popup.js is a module
 // that runs on load, so these are checked against the real markup before it is executed.
 const REQUIRED_IDS = [
-  'toggle', 'toggleLabel', 'test', 'getDaemon', 'status',
+  'toggle', 'toggleLabel', 'test', 'getDaemon', 'status', 'version',
   'licenseState', 'licenseForm', 'licenseKey', 'activateLicense', 'cancelKey', 'changeKey',
   'buyLink', 'licenseBox', 'licenseBody', 'toggleLicense', 'installBox', 'connectionBody', 'toggleConnection',
   'corePromptBody', 'toggleCorePrompt', 'corePromptText', 'saveCorePrompt', 'resetCorePrompt',
@@ -147,6 +148,7 @@ function boot({
         },
       },
       runtime: {
+        getManifest: () => ({ version: MANIFEST.version }),
         sendMessage: async (message) => {
           if (message.type === 'TEST_HEALTH') {
             return health ? { ok: true, health } : { ok: false, error: 'connection refused' };
@@ -218,8 +220,14 @@ test('popup.html declares every element popup.js looks up', () => {
 
 test('popup.html shows the shipped icon and no web-accessible asset', () => {
   assert.match(POPUP_HTML, /<img src="icons\/48\.png"/);
-  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-  assert.equal(manifest.web_accessible_resources, undefined, 'the popup needs no web_accessible_resources');
+  assert.equal(MANIFEST.web_accessible_resources, undefined, 'the popup needs no web_accessible_resources');
+});
+
+test('the footer shows the version of the installed extension', async () => {
+  const ids = boot();
+  assert.equal(ids.get('version').textContent, MANIFEST.version, 'the footer must show the loaded manifest version');
+  await settle();
+  assert.equal(ids.get('version').textContent, MANIFEST.version, 'the version must not change after the daemon answers');
 });
 
 test('a valid license collapses the form to a single Change key button', async () => {
