@@ -79,7 +79,7 @@
   function dedupeCalls(candidates) {
     const groups = new Map();
     for (const candidate of candidates) {
-      const key = `${candidate.cwd}\u0000${candidate.cmd}`.replace(/\s+/g, ' ');
+      const key = `${candidate.kind}\u0000${candidate.id}\u0000${candidate.cwd}\u0000${candidate.cmd}`.replace(/\s+/g, ' ');
       const group = groups.get(key);
       if (group) group.push(candidate);
       else groups.set(key, [candidate]);
@@ -101,10 +101,15 @@
   // structure. Only blocks that carry a complete-looking call are responses:
   // that keeps RESPONSE_WINDOW slots and response indices stable as the chat
   // grows, and user result blocks can never qualify (escaped upstream).
+  // Whether text holds a ShellBridge tag that the response scan must look at: a call or a goal.
+  function carriesShellTag(text) {
+    return /<shell_(?:call|goal)\b/i.test(text || '');
+  }
+
   function fallbackResponses(selector) {
     return outermostElements(document.querySelectorAll(selector)).filter(
       (el) =>
-        (el.textContent || '').includes('<shell_call') &&
+        carriesShellTag(el.textContent) &&
         !el.closest('[data-message-author-role="user"]'),
     );
   }
@@ -499,7 +504,7 @@
   function callElements(root) {
     const nodes = [];
     for (const el of root.querySelectorAll('*')) {
-      if ((el.textContent || '').includes('<shell_call')) nodes.push(el);
+      if (carriesShellTag(el.textContent)) nodes.push(el);
     }
     return nodes;
   }
@@ -597,7 +602,16 @@
             (existing) => existing.node.contains(node) || node.contains(existing.node),
           );
           if (overlaps) return;
-          candidates.push({ node, cmd: call.cmd, cwd: call.cwd, raw: call.raw });
+          candidates.push({
+            node,
+            kind: call.kind,
+            id: call.id,
+            cmd: call.cmd,
+            cwd: call.cwd,
+            timeout: call.timeout,
+            action: call.action,
+            raw: call.raw,
+          });
         };
 
         for (const node of responseEl.querySelectorAll(codeSelector)) {

@@ -1355,3 +1355,37 @@ test('deepseek never clicks a primary control outside the composer', async () =>
   assert.equal(result.ok, true);
   assert.deepEqual(clicked, ['inside']);
 });
+
+// A goal is a candidate like a call: it carries its kind, id and action, and dedupes the same way.
+const GOAL_BLOCK = '<shell_goal id="3" action="set">ship the parser</shell_goal>';
+
+test('a shell_goal block is a candidate carrying its kind, id and action', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const calls = adapter.findShellCalls(copilotResponse(callNode(GOAL_BLOCK)));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(
+    { kind: calls[0].kind, id: calls[0].id, action: calls[0].action, cmd: calls[0].cmd },
+    { kind: 'goal', id: '3', action: 'set', cmd: 'ship the parser' },
+  );
+});
+
+test('a hidden copy and a visible copy of one goal are one call', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const calls = adapter.findShellCalls(copilotResponse(callNode(GOAL_BLOCK, { visible: false }), callNode(GOAL_BLOCK)));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, 'goal');
+});
+
+test('an exec call and a goal with the same id and text stay separate calls', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const exec = callNode('<shell_call id="3" cwd=".">ship the parser</shell_call>');
+  const calls = adapter.findShellCalls(copilotResponse(exec, callNode(GOAL_BLOCK)));
+  // The adapter runs in a vm realm, so copy the array before comparing it.
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.map((c) => c.kind))), ['exec', 'goal']);
+});
+
+test('a goal quoting the placeholder body is not a call', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const calls = adapter.findShellCalls(copilotResponse(callNode('<shell_goal id="1" action="set">goal text</shell_goal>')));
+  assert.equal(calls.length, 0);
+});

@@ -387,3 +387,36 @@ test('a pending request keeps the event page awake until its reply arrives', asy
   await response;
   assert.equal(timers[0].cleared, true);
 });
+
+test('EXEC_SHELL forwards the call id and the per-call timeout', () => {
+  const { ports, send } = boot();
+  send({ type: 'EXEC_SHELL', id: 'e1', cmd: 'sleep 30', cwd: '.', provider: 'claude', conversation_id: 'c1', timeout: 60 });
+  assert.equal(ports[0].sent[0].id, 'e1');
+  assert.equal(ports[0].sent[0].timeout, 60);
+});
+
+test('GOAL_SET, GOAL_CLEAR and GOAL_GET send goal frames and answer with the host body', async () => {
+  const { ports, send } = boot();
+
+  const set = send({ type: 'GOAL_SET', conversation_id: 'c1', goal: 'ship it' });
+  assert.deepEqual(ports[0].sent[0], { req_id: '1', type: 'GOAL_SET', conversation_id: 'c1', goal: 'ship it' });
+  ports[0].reply({ req_id: '1', status: 200, body: { status: 'goal_set', goal: 'ship it' } });
+  assert.deepEqual(await set, { ok: true, goal: 'ship it' });
+
+  const get = send({ type: 'GOAL_GET', conversation_id: 'c1' });
+  assert.deepEqual(ports[0].sent[1], { req_id: '2', type: 'GOAL_GET', conversation_id: 'c1' });
+  ports[0].reply({ req_id: '2', status: 200, body: { status: 'ok', goal: 'ship it', set: true } });
+  assert.deepEqual(await get, { ok: true, goal: 'ship it', set: true });
+
+  const clear = send({ type: 'GOAL_CLEAR', conversation_id: 'c1' });
+  assert.deepEqual(ports[0].sent[2], { req_id: '3', type: 'GOAL_CLEAR', conversation_id: 'c1' });
+  ports[0].reply({ req_id: '3', status: 200, body: { status: 'goal_cleared' } });
+  assert.deepEqual(await clear, { ok: true });
+});
+
+test('a goal refused by the host surfaces its error text', async () => {
+  const { ports, send } = boot();
+  const set = send({ type: 'GOAL_SET', conversation_id: 'c1', goal: '' });
+  ports[0].reply({ req_id: '1', status: 400, body: { status: 'error', error: 'goal is required' } });
+  assert.deepEqual(await set, { ok: false, error: 'goal is required' });
+});

@@ -53,6 +53,7 @@ let nextRequestId = 1;
 // An open native port does not keep a Manifest V3 event page alive: the browser can unload it while a
 // long EXEC is still running, and the host would be killed with it. While requests are pending, an
 // extension API call every KEEPALIVE_MS keeps the page active. Mitigation, not a verified guarantee.
+// A per-call EXEC timeout of any length is covered the same way: the request stays pending until its reply.
 const KEEPALIVE_MS = 20000;
 let keepAliveTimer = null;
 
@@ -239,6 +240,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } else if (message.type === 'EXEC_SHELL') {
         pruneWhitelistNow();
         const reply = await requestHost('EXEC', {
+          id: message.id,
           cmd: message.cmd,
           cwd: message.cwd || '.',
           provider: message.provider || '',
@@ -246,6 +248,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           conversation_id: message.conversation_id || '',
           whitelist_cwd: message.whitelist_cwd === true,
           whitelist_paths: whitelist.map((entry) => entry.path),
+          timeout: message.timeout,
         });
         if (reply?.status === 200) {
           // The daemon names the stored path that covered this cwd; an older daemon never sends it.
@@ -257,6 +260,18 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
         }
         sendResponse(hostResult(reply, (result) => ({ ok: true, result })));
+      } else if (message.type === 'GOAL_SET') {
+        const reply = await requestHost('GOAL_SET', {
+          conversation_id: message.conversation_id || '',
+          goal: String(message.goal || ''),
+        });
+        sendResponse(hostResult(reply, (body) => ({ ok: true, goal: body.goal })));
+      } else if (message.type === 'GOAL_CLEAR') {
+        const reply = await requestHost('GOAL_CLEAR', { conversation_id: message.conversation_id || '' });
+        sendResponse(hostResult(reply, () => ({ ok: true })));
+      } else if (message.type === 'GOAL_GET') {
+        const reply = await requestHost('GOAL_GET', { conversation_id: message.conversation_id || '' });
+        sendResponse(hostResult(reply, (body) => ({ ok: true, goal: body.goal || '', set: body.set === true })));
       } else if (message.type === 'WHITELIST_LIST') {
         await whitelistLoaded;
         pruneWhitelistNow();

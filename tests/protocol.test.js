@@ -180,7 +180,7 @@ test('userInstructionsMarkdown produces a Markdown backup of the trimmed instruc
 
 test('the default core prompt keeps the shell_call protocol section', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /^# ShellBridge/);
-  assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call cwd="\."\>command here<\/shell_call>/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call id="2" cwd="\." timeout="120">command here<\/shell_call>/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /## 9\. User instructions\n\n\{user_instructions\}\n/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /await the user's instructions in one consice line\.$/);
 });
@@ -249,4 +249,101 @@ test('isAbsolutePath accepts POSIX, drive-letter and UNC paths only', () => {
   assert.equal(CORE.isAbsolutePath('.'), false);
   assert.equal(CORE.isAbsolutePath(''), false);
   assert.equal(CORE.isAbsolutePath(undefined), false);
+});
+
+// --- id, timeout and goal protocol -------------------------------------------
+
+test('parseShellCall reads the id, timeout and kind of an exec call', () => {
+  const call = CORE.parseShellCall('<shell_call id="7" cwd="src" timeout="120">npm test</shell_call>');
+  assert.deepEqual(
+    { kind: call.kind, id: call.id, cwd: call.cwd, cmd: call.cmd, timeout: call.timeout, action: call.action },
+    { kind: 'exec', id: '7', cwd: 'src', cmd: 'npm test', timeout: 120, action: null },
+  );
+});
+
+test('parseShellCall ignores a timeout that is not a positive number of seconds', () => {
+  for (const value of ['0', '-3', 'abc', '', 'Infinity']) {
+    const call = CORE.parseShellCall(`<shell_call id="1" timeout="${value}">ls</shell_call>`);
+    assert.equal(call.timeout, null, `timeout="${value}"`);
+  }
+  assert.equal(CORE.parseShellCall('<shell_call id="1" timeout="2.5">ls</shell_call>').timeout, 2.5);
+});
+
+test('parseShellCall leaves id null when it is missing or not a plain token', () => {
+  assert.equal(CORE.parseShellCall('<shell_call cwd=".">ls</shell_call>').id, null);
+  assert.equal(CORE.parseShellCall('<shell_call id="">ls</shell_call>').id, null);
+  assert.equal(CORE.parseShellCall('<shell_call id="a b">ls</shell_call>').id, null);
+  assert.equal(CORE.parseShellCall('<shell_call id="a.b">ls</shell_call>').id, null);
+});
+
+test('an attribute that only ends in id does not count as the id', () => {
+  assert.equal(CORE.parseShellCall('<shell_call data-id="9" cwd=".">ls</shell_call>').id, null);
+});
+
+test('parseShellCall reads a goal set and a goal clear', () => {
+  const set = CORE.parseShellCall('<shell_goal id="2" action="SET">ship the parser</shell_goal>');
+  assert.deepEqual(
+    { kind: set.kind, id: set.id, action: set.action, cmd: set.cmd },
+    { kind: 'goal', id: '2', action: 'set', cmd: 'ship the parser' },
+  );
+  const clear = CORE.parseShellCall('<shell_goal id="3" action="clear"></shell_goal>');
+  assert.equal(clear.action, 'clear');
+  assert.equal(clear.cmd, '');
+});
+
+test('parseShellCall reports an unknown or missing goal action as null', () => {
+  assert.equal(CORE.parseShellCall('<shell_goal id="4" action="pause">x</shell_goal>').action, null);
+  assert.equal(CORE.parseShellCall('<shell_goal id="4">x</shell_goal>').action, null);
+});
+
+test('the goal example body from the core prompt is a placeholder', () => {
+  assert.equal(CORE.isPlaceholder(CORE.parseShellCall('<shell_goal id="1" action="set">goal text</shell_goal>')), true);
+});
+
+test('formatShellResult echoes the id and omits the attribute when there is none', () => {
+  assert.equal(CORE.formatShellResult(0, '', '4'), '<shell_result id="4" exit_code="0"></shell_result>');
+  assert.equal(CORE.formatShellResult(1, '', null), '<shell_result exit_code="1"></shell_result>');
+  const withOutput = CORE.formatShellResult(0, 'hi', '4');
+  assert.ok(withOutput.startsWith('<shell_result id="4" exit_code="0">\n'));
+  assert.ok(withOutput.endsWith('\n</shell_result>'));
+  assert.ok(withOutput.includes('hi'));
+});
+
+test('formatShellResult escapes goal tags in the output', () => {
+  const text = CORE.formatShellResult(0, '<shell_goal id="9" action="set">x</shell_goal>', '5');
+  assert.ok(!/<shell_goal/i.test(text));
+  assert.ok(text.includes('<\\shell_goal'), text);
+});
+
+test('goalCheckDue waits for a full idle period and for nothing else to be running', () => {
+  const idle = {
+    now: 30000, lastActivityAt: 0, idleMs: 20000, streaming: false, inFlight: false,
+    awaitingApproval: false, enabled: true, goalPending: false,
+  };
+  assert.equal(CORE.goalCheckDue(idle), true);
+  assert.equal(CORE.goalCheckDue({ ...idle, now: 19999 }), false);
+  assert.equal(CORE.goalCheckDue({ ...idle, now: 20000 }), true);
+  for (const busy of [{ streaming: true }, { inFlight: true }, { awaitingApproval: true }, { goalPending: true }, { enabled: false }]) {
+    assert.equal(CORE.goalCheckDue({ ...idle, ...busy }), false, JSON.stringify(busy));
+  }
+});
+
+test('buildGoalCheck names the goal and asks for a finish or a clear', () => {
+  const text = CORE.buildGoalCheck('ship the parser');
+  assert.match(text, /ship the parser/);
+  assert.match(text, /action="clear"/);
+});
+
+test('the default core prompt documents ids, timeout and the goal tool', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_goal id="1" action="set">goal text<\/shell_goal>/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /timeout/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /echoes the id/);
+});
+
+test('formatElapsed and truncateCommand keep the running panel short', () => {
+  assert.equal(CORE.formatElapsed(0), '0s');
+  assert.equal(CORE.formatElapsed(9999), '9s');
+  assert.equal(CORE.formatElapsed(65000), '1m 05s');
+  assert.equal(CORE.truncateCommand('abc', 10), 'abc');
+  assert.equal(CORE.truncateCommand('abcdefghij', 5), 'abcd…');
 });

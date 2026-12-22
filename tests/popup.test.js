@@ -527,7 +527,7 @@ test('the core prompt shows the shipped default until the user saves one', async
   const ids = boot({ health: null });
   await settle();
   assert.equal(ids.get('corePromptText').value, DEFAULT_CORE_PROMPT);
-  assert.match(DEFAULT_CORE_PROMPT, /<shell_call cwd="\."/);
+  assert.match(DEFAULT_CORE_PROMPT, /<shell_call id="2" cwd="\." timeout="120">command here<\/shell_call>/);
 });
 
 test('a saved core prompt is shown in the editor', async () => {

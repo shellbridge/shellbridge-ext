@@ -105,7 +105,7 @@ Set these as `SHELLBRIDGE_*` environment variables.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `SHELLBRIDGE_WORKSPACE` | `%USERPROFILE%` (Windows), home dir elsewhere | Workspace boundary |
-| `SHELLBRIDGE_TIMEOUT_MS` | `25000` | Process timeout |
+| `SHELLBRIDGE_TIMEOUT_MS` | `25000` | Default process timeout; each call can override it with `timeout` (seconds) |
 | `SHELLBRIDGE_MAX_OUTPUT_CHARS` | `8000` | Output cap |
 | `SHELLBRIDGE_LICENSE` | unset | Polar key, activated on first run when no license state exists |
 
@@ -162,6 +162,9 @@ Every write and send is checked, not assumed.
 | Send | The click is a full pointer/mouse/click sequence. Success is reported only once the composer empties. Otherwise the panel shows *Composer did not submit*. |
 | Paste | The result must appear **exactly once** in the composer (whitespace ignored). A doubled write is cleared and rewritten through another channel, or reported as an error. A doubled `<shell_result>` is never sent. |
 | Execution | A `shell_call` runs only after the set of pending calls is unchanged across **two scans**. |
+| Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. |
+| Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set and the chat has been idle for 20 s, a goal check asks the model to finish or clear it. |
+| Running panel | While a command runs, a card shows the command, cwd, id, timeout and a live elapsed time. |
 | Scan loop | Leading-edge debounced, so a continuously mutating page cannot starve it. |
 | Environment | The first prompt gets an `<environment>` block: OS, arch, shell, workspace, user. Omitted when the daemon is unreachable. |
 | Status dot | Reports the **daemon**, not the toggle. Green = reachable, red = not, grey = OFF. |

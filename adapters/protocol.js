@@ -8,9 +8,14 @@
     root.ShellBridgeProtocol = api;
   }
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : this, function () {
-  const CALL_PATTERN = /<shell_call\b([^>]*)>([\s\S]*?)<\/shell_call>/gi;
-  const CWD_PATTERN = /\bcwd\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
-  const PLACEHOLDER_CMD = 'command here';
+  // One pattern for both tags: <shell_call> executes a command, <shell_goal> sets or clears the goal.
+  const CALL_PATTERN = /<(shell_call|shell_goal)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+  const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+  const GOAL_ACTIONS = ['set', 'clear'];
+  // The bootstrap prompt quotes these bodies; a model echoing the prompt must never run them.
+  const PLACEHOLDER_BODIES = ['command here', 'goal text'];
+  const MISSING_ID_MESSAGE =
+    'Missing or invalid id: resend the call with a unique id made of letters, digits, "_" or "-", such as id="1". The call was not executed.';
 
   const DEFAULT_CORE_PROMPT = `# ShellBridge — Local Execution Protocol
 
@@ -32,15 +37,27 @@ Your role is to complete tasks, not merely explain how the user could complete t
 
 ShellBridge is activated by a specific assistant response format. It is not a native shell tool.
 
+Before any command can run, set a goal for the task with the goal tool:
+
+\`\`\`xml
+<shell_goal id="1" action="set">goal text</shell_goal>
+\`\`\`
+
+Commands are refused until a goal is set. Clear the goal when the task is complete:
+
+\`\`\`xml
+<shell_goal id="9" action="clear"></shell_goal>
+\`\`\`
+
 Whenever you need to execute a command or inspect the local workspace, emit exactly one fenced XML code block using this structure:
 
 \`\`\`xml
-<shell_call cwd=".">command here</shell_call>
+<shell_call id="2" cwd="." timeout="120">command here</shell_call>
 \`\`\`
 
 The extension will intercept this block, execute the command locally, and return the result in this format:
 
-<shell_result exit_code="0">command output</shell_result>
+<shell_result id="2" exit_code="0">command output</shell_result>
 
 Follow these rules:
 
@@ -52,6 +69,11 @@ Follow these rules:
 6. Keep command output manageable. Inspect large files using targeted searches, line ranges, or smaller commands.
 7. Do not assume a command executed successfully simply because you emitted a request.
 8. If no result arrives, do not fabricate one or assume execution succeeded.
+9. Every \`<shell_call>\` and \`<shell_goal>\` needs an \`id\` made of letters, digits, \`_\` or \`-\`. Give each one a new id, counting up (1, 2, 3, …). Never reuse an id: a reused id is ignored silently and gets no result.
+10. Every \`<shell_result>\` echoes the id of the call it answers. Match results to calls by id.
+11. \`timeout\` is optional and gives the limit in seconds. The default is 25 seconds. Set a larger value for long-running commands. An invalid value is ignored.
+12. When the goal is still set and ShellBridge has been idle for a while, you will receive a goal check. Either continue the task or clear the goal with a \`<shell_goal>\` clear call.
+13. Goals are kept in memory. If a command is refused with "No goal set", set the goal again before retrying.
 
 ## 3. Autonomous Task Execution
 
@@ -153,32 +175,105 @@ Keep the report factual, structured, and easy to scan. Use compact tables or cod
 
 For now, just cknowledge your role and await the user's instructions in one consice line.`;
 
-  // Returns the first complete call in `text`, or null. Tolerates attribute
-  // order/case/quoting, extra attributes and multi-line bodies.
+  // The value of one attribute, trimmed, or undefined when it is absent. Matches whole attribute
+  // names only, so `data-id` never reads as `id`.
+  function readAttr(attrs, name) {
+    const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(attrs || '');
+    if (!match) return undefined;
+    return (match[1] ?? match[2] ?? match[3] ?? '').trim();
+  }
+
+  // Returns the first complete <shell_call> or <shell_goal> in `text`, or null. Tolerates attribute
+  // order/case/quoting, extra attributes and multi-line bodies. `id` is null when missing or invalid;
+  // `timeout` is a positive number of seconds or null; `action` is set for goals only.
   function parseShellCall(text) {
     if (typeof text !== 'string') return null;
     CALL_PATTERN.lastIndex = 0;
     const match = CALL_PATTERN.exec(text);
     if (!match) return null;
 
-    const attrMatch = CWD_PATTERN.exec(match[1] || '');
-    const rawCwd = attrMatch
-      ? (attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '')
-      : '';
-    const cwd = rawCwd.trim() || '.';
+    const attrs = match[2] || '';
+    const kind = match[1].toLowerCase() === 'shell_goal' ? 'goal' : 'exec';
+    const rawId = readAttr(attrs, 'id');
+    const rawTimeout = readAttr(attrs, 'timeout');
+    const timeout = rawTimeout !== undefined && Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0
+      ? Number(rawTimeout)
+      : null;
+    const rawAction = (readAttr(attrs, 'action') || '').toLowerCase();
 
     return {
-      cwd,
-      cmd: match[2].trim(),
+      kind,
+      id: rawId && ID_PATTERN.test(rawId) ? rawId : null,
+      cwd: readAttr(attrs, 'cwd') || '.',
+      cmd: match[3].trim(),
+      timeout: kind === 'exec' ? timeout : null,
+      action: kind === 'goal' && GOAL_ACTIONS.includes(rawAction) ? rawAction : null,
       raw: match[0],
     };
   }
 
-  // The core prompt itself contains `<shell_call cwd=".">command here</shell_call>`.
-  // A model quoting the prompt must never cause `command here` to run.
+  // The core prompt itself contains example calls. A model quoting the prompt must never run them.
   function isPlaceholder(call) {
-    const cmd = typeof call === 'string' ? call : call && call.cmd;
-    return typeof cmd === 'string' && cmd.trim() === PLACEHOLDER_CMD;
+    const body = typeof call === 'string' ? call : call && call.cmd;
+    return typeof body === 'string' && PLACEHOLDER_BODIES.includes(body.trim());
+  }
+
+  // Shows the model a result's text without letting it open a tag of its own.
+  function escapeShellTags(output) {
+    return String(output).replace(/<(\/?shell_(?:result|call|goal)\b)/gi, '<\\$1');
+  }
+
+  function buildCodeFence(text) {
+    const runs = String(text).match(/`+/g) || [];
+    let maxLen = 3;
+    for (const run of runs) {
+      if (run.length > maxLen) maxLen = run.length;
+    }
+    return '`'.repeat(maxLen + 1);
+  }
+
+  // The <shell_result> the model reads back. `id` echoes the call it answers; null omits the attribute.
+  function formatShellResult(exitCode, output, id) {
+    const idAttr = id ? ` id="${id}"` : '';
+    const open = `<shell_result${idAttr} exit_code="${exitCode}"`;
+    const safeOutput = escapeShellTags(output || '');
+    if (!safeOutput) return `${open}></shell_result>`;
+    const fence = buildCodeFence(safeOutput);
+    return `${open}>\n${fence}text\n${safeOutput}\n${fence}\n</shell_result>`;
+  }
+
+  // Idle time after which a goal check is sent while a goal is set.
+  const GOAL_IDLE_MS = 20000;
+
+  // True when a goal check should be sent now: a goal may be set, nothing is streaming or running,
+  // no approval is waiting, no goal read is already in flight, and the session has been idle long enough.
+  function goalCheckDue({ now, lastActivityAt, idleMs, streaming, inFlight, awaitingApproval, enabled, goalPending }) {
+    if (!enabled || streaming || inFlight || awaitingApproval || goalPending) return false;
+    return now - lastActivityAt >= idleMs;
+  }
+
+  // The message that asks the model to finish or clear a goal it has left set.
+  function buildGoalCheck(goal) {
+    return [
+      'ShellBridge goal check. The goal is still set:',
+      goal,
+      'ShellBridge has been idle. If the goal is complete, clear it with a <shell_goal> call using action="clear" and a new id.',
+      'If it is not complete, continue the task with a new <shell_call> using a new id.',
+    ].join('\n');
+  }
+
+  // "12s" or "1m 05s": the elapsed time shown on the running panel.
+  function formatElapsed(ms) {
+    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+    if (totalSeconds < 60) return `${totalSeconds}s`;
+    const minutes = Math.floor(totalSeconds / 60);
+    return `${minutes}m ${String(totalSeconds % 60).padStart(2, '0')}s`;
+  }
+
+  // Shortens a command for a single line of the running panel, keeping the start of it.
+  function truncateCommand(cmd, max = 160) {
+    const text = String(cmd || '');
+    return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
   }
 
   // FNV-1a (32-bit) hex over the joined parts.
@@ -288,8 +383,16 @@ For now, just cknowledge your role and await the user's instructions in one cons
   return {
     DEFAULT_CORE_PROMPT,
     WHITELIST_MAX_AGE_MS,
+    GOAL_IDLE_MS,
+    MISSING_ID_MESSAGE,
     parseShellCall,
     isPlaceholder,
+    formatShellResult,
+    escapeShellTags,
+    goalCheckDue,
+    buildGoalCheck,
+    formatElapsed,
+    truncateCommand,
     signatureOf,
     environmentBlock,
     appendEnvironment,

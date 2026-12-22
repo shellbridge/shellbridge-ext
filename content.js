@@ -72,6 +72,14 @@
       .approve { background:#1e8e3e; color:#fff; }
       .deny { background:#a50e0e; color:#fff; }
       .whitelist { background:#795548; color:#fff; }
+      .card.running { border-color:#8ab4f8; }
+      .run-head { display:flex; align-items:center; gap:8px; }
+      .spinner { width:12px; height:12px; flex-shrink:0; box-sizing:border-box;
+        border:2px solid #5f6368; border-top-color:#8ab4f8; border-radius:50%;
+        animation: spin .9s linear infinite; }
+      @keyframes spin { to { transform: rotate(360deg); } }
+      .elapsed { margin-left:auto; color:#bdc1c6; font-variant-numeric: tabular-nums; }
+      .meta { color:#bdc1c6; font-size:12px; }
     </style>
     <div class="shellbridge-panel hidden" id="panel">
       <div class="row">
@@ -89,6 +97,11 @@
           <button class="approve" id="approve">Approve &amp; Run</button>
         </div>
       </div>
+      <div class="card running" id="running">
+        <div class="run-head"><span class="spinner"></span><strong>Running</strong><span class="elapsed" id="elapsed"></span></div>
+        <div class="cmd" id="runningCmd"></div>
+        <div class="meta" id="runningMeta"></div>
+      </div>
     </div>
     <div class="shellbridge-notice hidden" id="notice">
       ShellBridge was updated or disabled. Reload this page to reconnect.
@@ -102,13 +115,25 @@
   const approvalCard = shadow.getElementById('approval');
   const reasonsLabel = shadow.getElementById('reasons');
   const cmdLabel = shadow.getElementById('cmd');
+  const runningCard = shadow.getElementById('running');
+  const runningCmdLabel = shadow.getElementById('runningCmd');
+  const runningMeta = shadow.getElementById('runningMeta');
+  const elapsedLabel = shadow.getElementById('elapsed');
 
   const state = { enabled: false };
+  // How often the goal check looks at the session; the idle rule itself lives in protocol.goalCheckDue.
+  const GOAL_TICK_MS = 2000;
   let daemonConnected = false;
   let inFlight = false;
   let approvalResolve = null;
   let debounceTimer = null;
   let healthTimer = null;
+  let goalTimer = null;
+  let goalPending = false;
+  // Any streaming, command, result or goal check resets this; a goal check waits for GOAL_IDLE_MS of quiet.
+  let lastActivityAt = Date.now();
+  let runningTicker = null;
+  let runningSince = 0;
   let observer = null;
   let dead = false;
   // The in-page claim this instance owns, so it is only ever cleared by its owner.
@@ -155,8 +180,12 @@
   function releaseWork() {
     clearTimeout(debounceTimer);
     clearInterval(healthTimer);
+    clearInterval(goalTimer);
+    clearInterval(runningTicker);
     debounceTimer = null;
     healthTimer = null;
+    goalTimer = null;
+    runningTicker = null;
     observer?.disconnect();
     observer = null;
     try {
@@ -238,31 +267,19 @@
     }
   }
 
-  function recordExecuted(conversationId, signature, status) {
+  function recordExecuted(conversationId, key, status) {
     const bucket = executed[conversationId] || (executed[conversationId] = {});
-    bucket[signature] = { at: Date.now(), status };
+    bucket[key] = { at: Date.now(), status };
     pruneExecuted();
     persistExecuted();
   }
 
-  function escapeShellTags(output) {
-    return String(output).replace(/<(\/?shell_(?:result|call)\b)/gi, '<\\$1');
-  }
+  // Call ids share the conversation's executed bucket under an "id:" key. Signatures are hex, so the two never collide.
+  const idKey = (id) => `id:${id}`;
 
-  function buildCodeFence(text) {
-    const runs = String(text).match(/`+/g) || [];
-    let maxLen = 3;
-    for (const run of runs) {
-      if (run.length > maxLen) maxLen = run.length;
-    }
-    return '`'.repeat(maxLen + 1);
-  }
-
-  function formatShellResult(exitCode, output) {
-    const safeOutput = escapeShellTags(output || '');
-    if (!safeOutput) return `<shell_result exit_code="${exitCode}"></shell_result>`;
-    const fence = buildCodeFence(safeOutput);
-    return `<shell_result exit_code="${exitCode}">\n${fence}text\n${safeOutput}\n${fence}\n</shell_result>`;
+  // Any streaming, command, result or goal check counts as activity for the goal check's idle rule.
+  function touchActivity() {
+    lastActivityAt = Date.now();
   }
 
   function askForApproval(challenge) {
@@ -273,6 +290,32 @@
     return new Promise((resolve) => {
       approvalResolve = resolve;
     });
+  }
+
+  // The running card shows the command in flight with a live elapsed time. `since` keeps the clock
+  // running across an approval, so the time reflects the whole call rather than the last run.
+  function renderElapsed() {
+    elapsedLabel.textContent = protocol.formatElapsed(Date.now() - runningSince);
+  }
+
+  function showRunning(candidate, since) {
+    runningSince = since;
+    runningCmdLabel.textContent = protocol.truncateCommand(candidate.cmd);
+    runningMeta.textContent = [
+      `cwd: ${candidate.cwd}`,
+      `id: ${candidate.id}`,
+      candidate.timeout ? `timeout: ${candidate.timeout}s` : null,
+    ].filter(Boolean).join(' · ');
+    renderElapsed();
+    clearInterval(runningTicker);
+    runningTicker = setInterval(renderElapsed, 1000);
+    runningCard.classList.add('visible');
+  }
+
+  function hideRunning() {
+    clearInterval(runningTicker);
+    runningTicker = null;
+    runningCard.classList.remove('visible');
   }
 
   shadow.getElementById('approve').addEventListener('click', () => {
@@ -311,6 +354,12 @@
         const signature = protocol.signatureOf(conversationId, key, ordinal, call.cmd, call.cwd);
         if (bucket[signature]) continue;
         if (call.node?.dataset?.shellbridgeClaim === signature) continue;
+        // A reused id is skipped silently: no command runs and no result is sent. Recording the
+        // signature keeps the skipped call from being judged again on every scan.
+        if (call.id !== null && bucket[idKey(call.id)]) {
+          recordExecuted(conversationId, signature, 'duplicate');
+          continue;
+        }
         pending.push({ ...call, signature, responseIndex: index, ordinal });
       }
     }
@@ -343,6 +392,102 @@
     return sent;
   }
 
+  // Sets or clears the conversation goal. Returns what the model reads back.
+  async function applyGoal(candidate, conversationId) {
+    if (!candidate.action) {
+      return { exitCode: 1, output: 'Unknown goal action: use action="set" or action="clear".', status: 'error' };
+    }
+    const reply = candidate.action === 'set'
+      ? await sendMessage({ type: 'GOAL_SET', conversation_id: conversationId, goal: candidate.cmd })
+      : await sendMessage({ type: 'GOAL_CLEAR', conversation_id: conversationId });
+    if (!reply?.ok) {
+      return { exitCode: 1, output: reply?.error || 'ShellBridge request failed', status: 'error' };
+    }
+    return {
+      exitCode: 0,
+      output: candidate.action === 'set' ? `Goal set: ${candidate.cmd}` : 'Goal cleared.',
+      status: 'done',
+    };
+  }
+
+  // Runs one <shell_call> through the daemon, including the approval round trip. Returns null when this
+  // instance was released mid-call, so nothing is delivered for it.
+  async function runExec(candidate, conversationId) {
+    const since = Date.now();
+    const baseRequest = {
+      id: candidate.id,
+      cmd: candidate.cmd,
+      cwd: candidate.cwd,
+      provider: adapter.name,
+      conversation_id: conversationId,
+      ...(candidate.timeout ? { timeout: candidate.timeout } : {}),
+    };
+
+    setStatus('Running');
+    showRunning(candidate, since);
+    let execution = await sendMessage({ type: 'EXEC_SHELL', ...baseRequest });
+    if (dead) return null;
+
+    if (execution?.ok && execution.result?.status === 'needs_approval') {
+      hideRunning();
+      const decision = await askForApproval(execution.result);
+      if (dead) return null;
+      if (decision === 'deny') {
+        execution = {
+          ok: true,
+          result: { status: 'executed', exit_code: 126, output: 'Command denied by user (HITL).' },
+        };
+      } else {
+        const challenge = execution.result;
+        showRunning(candidate, since);
+        execution = await sendMessage({
+          type: 'EXEC_SHELL',
+          ...baseRequest,
+          approval_id: challenge.approval_id,
+          whitelist_cwd: decision === 'whitelist',
+          // The background script stores this path when the user whitelists it.
+          resolved_cwd: challenge.resolved_cwd,
+        });
+        if (dead) return null;
+      }
+    }
+    hideRunning();
+
+    if (execution?.status === 'license_required') {
+      daemonConnected = true;
+      updateIndicator();
+      setStatus('Blocked');
+      return { exitCode: 1, output: execution.error || 'ShellBridge license required.', status: 'license' };
+    }
+
+    if (!execution?.ok) {
+      daemonConnected = false;
+      updateIndicator();
+      setStatus('Error');
+      return { exitCode: 1, output: execution?.error || 'ShellBridge request failed', status: 'error' };
+    }
+
+    daemonConnected = true;
+    updateIndicator();
+    setStatus('Idle');
+    return {
+      exitCode: execution.result?.exit_code ?? 1,
+      output: execution.result?.output || '',
+      status: 'done',
+    };
+  }
+
+  // The reply for one call: a call without a usable id is refused with one error and never runs.
+  function replyFor(candidate, conversationId) {
+    if (candidate.id === null) {
+      setStatus('Error');
+      return Promise.resolve({ exitCode: 1, output: protocol.MISSING_ID_MESSAGE, status: 'invalid' });
+    }
+    return candidate.kind === 'goal'
+      ? applyGoal(candidate, conversationId)
+      : runExec(candidate, conversationId);
+  }
+
   async function processPending() {
     debounceTimer = null;
     if (dead) return;
@@ -357,6 +502,7 @@
     if (!state.enabled) return;
     if (adapter.isStreaming()) {
       lastCallToken = null;
+      touchActivity();
       scheduleScan(1000);
       return;
     }
@@ -373,72 +519,22 @@
     if (!candidate) return;
 
     inFlight = true;
+    touchActivity();
     // Synchronous in-page claim, set before the first await, so a second
     // MutationObserver tick cannot start the same command twice.
     if (candidate.node?.dataset) {
       candidate.node.dataset.shellbridgeClaim = candidate.signature;
       currentClaim = { node: candidate.node, signature: candidate.signature };
     }
-    setStatus('Running');
-
-    const baseRequest = {
-      cmd: candidate.cmd,
-      cwd: candidate.cwd,
-      provider: adapter.name,
-      conversation_id: conversationId,
-    };
 
     try {
-      let execution = await sendMessage({ type: 'EXEC_SHELL', ...baseRequest });
-      if (dead) return;
-
-      if (execution?.ok && execution.result?.status === 'needs_approval') {
-        const decision = await askForApproval(execution.result);
-        if (dead) return;
-        if (decision === 'deny') {
-          execution = {
-            ok: true,
-            result: { status: 'executed', exit_code: 126, output: 'Command denied by user (HITL).' },
-          };
-        } else {
-          const challenge = execution.result;
-          execution = await sendMessage({
-            type: 'EXEC_SHELL',
-            ...baseRequest,
-            approval_id: challenge.approval_id,
-            whitelist_cwd: decision === 'whitelist',
-            // The background script stores this path when the user whitelists it.
-            resolved_cwd: challenge.resolved_cwd,
-          });
-          if (dead) return;
-        }
-      }
-
-      if (execution?.status === 'license_required') {
-        daemonConnected = true;
-        updateIndicator();
-        setStatus('Blocked');
-        const sent = await deliverResult(formatShellResult(1, execution.error || 'ShellBridge license required.'));
-        recordExecuted(conversationId, candidate.signature, sent.ok ? 'license' : 'failed');
-        return;
-      }
-
-      if (!execution?.ok) {
-        daemonConnected = false;
-        updateIndicator();
-        setStatus('Error');
-        const output = execution?.error || 'ShellBridge request failed';
-        const sent = await deliverResult(formatShellResult(1, output));
-        recordExecuted(conversationId, candidate.signature, sent.ok ? 'error' : 'failed');
-        return;
-      }
-
-      daemonConnected = true;
-      updateIndicator();
-      setStatus('Idle');
-      const exitCode = execution.result?.exit_code ?? 1;
-      const sent = await deliverResult(formatShellResult(exitCode, execution.result?.output || ''));
-      recordExecuted(conversationId, candidate.signature, sent.ok ? 'done' : 'failed');
+      const reply = await replyFor(candidate, conversationId);
+      if (dead || !reply) return;
+      // The id is recorded before delivery: if the send fails, the same id must still not run again.
+      if (candidate.id !== null) recordExecuted(conversationId, idKey(candidate.id), reply.status);
+      const sent = await deliverResult(protocol.formatShellResult(reply.exitCode, reply.output, candidate.id));
+      recordExecuted(conversationId, candidate.signature, sent.ok ? reply.status : 'failed');
+      touchActivity();
     } catch (error) {
       daemonConnected = false;
       updateIndicator();
@@ -447,14 +543,47 @@
       // If the context died, deliverResult cannot work and the call must stay
       // unrecorded so it is retried after the page or extension reloads.
       if (!dead && contextAlive()) {
-        const sent = await deliverResult(formatShellResult(1, output));
+        const sent = await deliverResult(protocol.formatShellResult(1, output, candidate.id));
         recordExecuted(conversationId, candidate.signature, sent.ok ? 'error' : 'failed');
       }
     } finally {
+      hideRunning();
       clearClaim();
       inFlight = false;
+      touchActivity();
       // Another call in the same response may still be waiting.
       if (!dead) scheduleScan();
+    }
+  }
+
+  // Asks the model to finish or clear a goal it has left set. Runs on a timer; the idle rule is in
+  // protocol.goalCheckDue, and a check counts as activity, so the next one waits another idle period.
+  async function goalTick() {
+    if (dead) return;
+    const due = protocol.goalCheckDue({
+      now: Date.now(),
+      lastActivityAt,
+      idleMs: protocol.GOAL_IDLE_MS,
+      streaming: adapter.isStreaming(),
+      inFlight,
+      awaitingApproval: approvalResolve !== null,
+      enabled: state.enabled,
+      goalPending,
+    });
+    if (!due) return;
+    goalPending = true;
+    try {
+      const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: adapter.getConversationId() });
+      if (dead) return;
+      if (goal?.ok && goal.set) {
+        const sent = await adapter.insertAndSend(protocol.buildGoalCheck(goal.goal));
+        if (!sent.ok) setStatus(`Error: ${sent.error}`);
+      }
+    } catch {
+      // Daemon unreachable: the next check waits for another idle period.
+    } finally {
+      goalPending = false;
+      touchActivity();
     }
   }
 
@@ -633,6 +762,8 @@
         checkDaemonHealth();
       }
     }, HEALTH_INTERVAL_MS);
+
+    goalTimer = setInterval(goalTick, GOAL_TICK_MS);
   }
 
   init();

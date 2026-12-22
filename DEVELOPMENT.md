@@ -26,7 +26,7 @@ Tests cover the protocol parser, signatures, and provider adapter configs.
 
 Adapters live in `extension/adapters/`:
 
-- `protocol.js` parses `<shell_call>` blocks
+- `protocol.js` parses `<shell_call>` and `<shell_goal>` blocks, formats `<shell_result>` and holds the pure goal-check and panel helpers
 - `base.js` holds the shared implementation
 - one file per provider only declares its selectors
 
