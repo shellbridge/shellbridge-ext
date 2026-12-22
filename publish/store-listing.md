@@ -14,7 +14,7 @@ fields from their dashboards, not from `manifest.json`: the manifest only carrie
 | Support email | support@dpax.fr |
 | Support website | https://shellbridge.dpax.fr/ |
 | License | MIT (see `LICENSE`), copyright ShellBridge contributors |
-| Privacy | The extension sends prompts and command output only to the ShellBridge native host on this computer, through the browser's native messaging channel. Its only network requests of its own are made when you click Get daemon: it reads the release list and downloads the ShellBridge file from `shellbridge.dpax.fr`. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
+| Privacy | The extension sends prompts and command output only to the ShellBridge native host on this computer, through the browser's native messaging channel. Its only network requests of its own are made when you click Get daemon: it reads the release list and downloads the ShellBridge file from `shellbridge.dpax.fr`. The daily update check is done by the chat assistant with its own browsing, not by the extension. License checks go to Polar (`api.polar.sh`) when a license key is activated. |
 
 ## Description
 
@@ -29,7 +29,7 @@ What it does:
 
 Setup:
 
-1. Download ShellBridge from https://shellbridge.dpax.fr/#download (Windows ShellBridge.exe, macOS archive, or Linux .deb / .rpm) and run it once. On macOS, extract the archive and run `shellbridge install` from Terminal. It registers the host for your user account only, never as root or SYSTEM, and installs no service.
+1. Download ShellBridge from https://shellbridge.dpax.fr/download/ (Windows ShellBridge_<version>.exe, macOS archive, or Linux .deb / .rpm) and run it once. On macOS, extract the archive and run `shellbridge install` from Terminal. It registers the host for your user account only, never as root or SYSTEM, and installs no service.
 2. Open the extension popup and click Test Connection.
 3. Open a supported provider page and use the panel to start a session.
 

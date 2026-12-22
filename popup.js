@@ -38,7 +38,7 @@ const protocol = globalThis.ShellBridgeProtocol;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Placeholder: replace with the real purchase page before release.
 const BUY_URL = "https://buy.polar.sh/polar_cl_G5WwkWQMRf5HWQEvvRTe30yn4V5dMCl2ulh912q64hs";
-const DOWNLOAD_URL = "https://shellbridge.dpax.fr/#download";
+const DOWNLOAD_URL = "https://shellbridge.dpax.fr/download/";
 // Release files are published under this folder; its manifest.json lists the current file names and hashes.
 const DOWNLOAD_BASE = "https://shellbridge.dpax.fr/downloads/";
 let isEnabled = false;

@@ -19,14 +19,14 @@ const RELEASE = {
   version: '0.3.1',
   tag: 'v0.3.1',
   files: [
-    { platform: 'windows', name: 'ShellBridge.exe', size: 1, sha256: 'WIN_HASH' },
+    { platform: 'windows', name: 'ShellBridge_0.3.1.exe', size: 1, sha256: 'WIN_HASH' },
     { platform: 'macos', name: 'shellbridge_0.3.1_darwin_all.tar.gz', size: 1, sha256: 'MAC_HASH' },
     { platform: 'linux', name: 'shellbridge_0.3.1_linux_amd64.deb', size: 1, sha256: 'AMD_HASH' },
     { platform: 'linux', name: 'shellbridge_0.3.1_linux_arm64.deb', size: 1, sha256: 'ARM_HASH' },
     { platform: 'linux', name: 'shellbridge-0.3.1-1.x86_64.rpm', size: 1, sha256: 'RPM_HASH' },
   ],
 };
-const WINDOWS_PATH = 'C:\\Users\\me\\Downloads\\ShellBridge.exe';
+const WINDOWS_PATH = 'C:\\Users\\me\\Downloads\\ShellBridge_0.3.1.exe';
 const DOWNLOAD_ID = 7;
 
 // Every element the popup asks for, and the ids popup.html must therefore carry. popup.js is a module
@@ -378,7 +378,7 @@ test('the header switch reflects and updates the ShellBridge ON/OFF label', asyn
 
 test('pickAsset chooses the Windows build, the macOS archive, the Linux .deb for the CPU, and nothing for an unknown CPU', () => {
   const pickAsset = boot({ health: null }).popup('pickAsset');
-  assert.equal(plain(pickAsset(RELEASE, { os: 'win', arch: 'amd64' })).name, 'ShellBridge.exe');
+  assert.equal(plain(pickAsset(RELEASE, { os: 'win', arch: 'amd64' })).name, 'ShellBridge_0.3.1.exe');
   assert.equal(plain(pickAsset(RELEASE, { os: 'mac', arch: 'arm64' })).name, 'shellbridge_0.3.1_darwin_all.tar.gz');
   assert.equal(plain(pickAsset(RELEASE, { os: 'mac', arch: 'amd64' })).name, 'shellbridge_0.3.1_darwin_all.tar.gz');
   assert.equal(plain(pickAsset(RELEASE, { os: 'linux', arch: 'amd64' })).name, 'shellbridge_0.3.1_linux_amd64.deb');
@@ -401,7 +401,7 @@ test('Get daemon downloads the Windows build with a save dialog, shows it and pu
   const ids = boot({ health: null, sent, downloads, shown });
   await settle();
   await ids.get('getDaemon').click();
-  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}ShellBridge.exe`, conflictAction: 'uniquify', saveAs: true }]);
+  assert.deepEqual(downloads, [{ url: `${DOWNLOAD_BASE}ShellBridge_0.3.1.exe`, conflictAction: 'uniquify', saveAs: true }]);
   assert.deepEqual(shown, [DOWNLOAD_ID]);
   assert.equal(sent.length, 1);
   assert.equal(sent[0].type, 'SEND_PROMPT');
@@ -464,7 +464,7 @@ test('Get daemon still downloads on a page that is not a chat, and asks for a ch
   assert.deepEqual(sent, []);
   assert.match(
     ids.get('status').textContent,
-    /^Saved .*ShellBridge\.exe\. example\.com is not a supported chat\. Open one of: .*Open a supported chat and click Get daemon again/,
+    /^Saved .*ShellBridge_0\.3\.1\.exe\. example\.com is not a supported chat\. Open one of: .*Open a supported chat and click Get daemon again/,
   );
 });
 

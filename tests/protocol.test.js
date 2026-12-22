@@ -7,6 +7,10 @@ const {
   signatureOf,
   environmentBlock,
   appendEnvironment,
+  localDateKey,
+  shouldCheckUpdate,
+  updateCheckBlock,
+  buildFirstPrompt,
 } = require('../adapters/protocol.js');
 
 test('parseShellCall reads a plain call', () => {
@@ -86,6 +90,7 @@ test('signatureOf separates by response index, ordinal and conversation', () => 
 
 const HEALTH = {
   ok: true,
+  version: '0.1.0',
   os: 'windows',
   arch: 'amd64',
   shell: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
@@ -124,6 +129,61 @@ test('appendEnvironment adds the block after the prompt', () => {
 test('appendEnvironment sends the bare prompt without a daemon', () => {
   assert.equal(appendEnvironment('base prompt', null), 'base prompt');
   assert.equal(appendEnvironment('base prompt', { ok: false }), 'base prompt');
+});
+
+test('localDateKey formats the local calendar day as YYYY-MM-DD', () => {
+  assert.equal(localDateKey(new Date(2026, 0, 5, 23, 59)), '2026-01-05');
+  assert.equal(localDateKey(new Date(2026, 11, 22, 0, 1)), '2026-12-22');
+});
+
+test('shouldCheckUpdate runs when no check was stored or the stored day is earlier', () => {
+  assert.equal(shouldCheckUpdate(undefined, '2026-12-22'), true);
+  assert.equal(shouldCheckUpdate('', '2026-12-22'), true);
+  assert.equal(shouldCheckUpdate('garbage', '2026-12-22'), true);
+  assert.equal(shouldCheckUpdate('2026-12-21', '2026-12-22'), true);
+});
+
+test('shouldCheckUpdate skips when the stored day is today', () => {
+  assert.equal(shouldCheckUpdate('2026-12-22', '2026-12-22'), false);
+});
+
+test('updateCheckBlock names the installed version and asks for a lookup', () => {
+  const block = updateCheckBlock({ ok: true, version: 'v0.1.0' });
+  assert.match(block, /^<daemon_update_check>/);
+  assert.match(block, /Installed ShellBridge daemon version: 0\.1\.0\./);
+  assert.match(block, /shellbridge\.dpax\.fr\/download\//);
+  assert.match(block, /ShellBridge_<version>/);
+  assert.match(block, /<\/daemon_update_check>$/);
+});
+
+test('updateCheckBlock reports an old daemon without a version as older than 0.1.0 and still offers', () => {
+  const block = updateCheckBlock({ ok: true, os: 'linux' });
+  assert.match(block, /unknown, older than 0\.1\.0/);
+  assert.match(block, /offer to guide the update/);
+});
+
+test('updateCheckBlock is skipped for dev and empty versions and without a daemon', () => {
+  assert.equal(updateCheckBlock({ ok: true, version: 'dev' }), '');
+  assert.equal(updateCheckBlock({ ok: true, version: '  ' }), '');
+  assert.equal(updateCheckBlock(null), '');
+  assert.equal(updateCheckBlock(undefined), '');
+});
+
+test('buildFirstPrompt adds the update check after the environment, once per day', () => {
+  const first = buildFirstPrompt({ basePrompt: 'base', health: HEALTH, lastCheckDate: '', today: '2026-12-22' });
+  assert.equal(first.checkedOn, '2026-12-22');
+  assert.ok(first.text.indexOf('<environment>') < first.text.indexOf('<daemon_update_check>'));
+  assert.match(first.text, /Installed ShellBridge daemon version: 0\.1\.0\./);
+
+  const again = buildFirstPrompt({ basePrompt: 'base', health: HEALTH, lastCheckDate: '2026-12-22', today: '2026-12-22' });
+  assert.equal(again.checkedOn, null);
+  assert.doesNotMatch(again.text, /daemon_update_check/);
+  assert.match(again.text, /<environment>/);
+});
+
+test('buildFirstPrompt sends the bare prompt and no check when the daemon is unreachable', () => {
+  const built = buildFirstPrompt({ basePrompt: 'base', health: null, lastCheckDate: '', today: '2026-12-22' });
+  assert.deepEqual(built, { text: 'base', checkedOn: null });
 });
 
 // Firefox content scripts see `window` and `globalThis` as different objects, and

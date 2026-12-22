@@ -67,7 +67,7 @@ flowchart LR
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows | `ShellBridge.exe` | No installer. Double-click once to register the host under your user (HKCU). Not a service. Keep the exe in a folder you will not move. |
+| Windows | `ShellBridge_<version>.exe` | No installer. Double-click once to register the host under your user (HKCU). Not a service. Keep the exe in a folder you will not move. |
 | Linux | `.deb` (amd64, arm64), `.rpm`, or install script | Run `shellbridge install` after installing. |
 | macOS | `shellbridge_<version>_darwin_all.tar.gz` | One universal archive for Intel and Apple Silicon. Extract it, then run `shellbridge install` from Terminal (the extracted `shellbridge` file, not a service). |
 
@@ -91,7 +91,7 @@ shellbridge status
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select `extension/`.
 4. Open the popup and click **Test Connection**.
-5. If it says the host is missing, run `ShellBridge.exe` (Windows) or `shellbridge install` (Linux, macOS).
+5. If it says the host is missing, run `ShellBridge_<version>.exe` (Windows) or `shellbridge install` (Linux, macOS).
 
 > [!TIP]
 > The floating panel stays hidden while ShellBridge is OFF.
@@ -151,6 +151,11 @@ Whitelisted paths:
 - are listed, removed, or added in the popup's **Whitelisted paths** card,
 - expire after **15 days** unused. Each command run inside a path refreshes it.
 
+Daily update check:
+
+- On the first prompt of each calendar day, the prompt also carries the installed daemon version and asks the chat assistant to look for a newer release. The assistant uses its own browsing, not a ShellBridge command. If a newer one exists, it tells you and offers to guide the update.
+- The day of the last check is kept in local extension storage (`update_check`). The check is written only after the prompt is sent, so a failed send does not use up the day.
+
 ---
 
 ## Reliability
@@ -196,6 +201,9 @@ Gemini (free), ChatGPT, DeepSeek and Copilot (license required). Claude is a stu
 
 **What does the model see about my machine?**
 On the first prompt, an `<environment>` block with OS, arch, shell, workspace and user. It is left out when the daemon is unreachable.
+
+**Does the assistant check for daemon updates?**
+Once a day, on the first prompt, the assistant looks up the latest ShellBridge release with its own browsing and tells you if yours is older. Nothing is downloaded or installed without you. The extension itself makes no extra requests for this.
 
 **Where do I buy a license?**
 From the link in the popup.

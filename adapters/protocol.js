@@ -317,6 +317,49 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return `${basePrompt}\n\n${block}`;
   }
 
+  // The calendar day in local time as YYYY-MM-DD: the granularity of the daily update check.
+  function localDateKey(date) {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  // True when the update check has not run today. A missing or malformed stored day counts as never.
+  function shouldCheckUpdate(lastDate, today) {
+    const valid = typeof lastDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(lastDate);
+    return !valid || lastDate < today;
+  }
+
+  // The block that asks the chat agent to look for a newer daemon. The agent does the lookup with its own
+  // browsing or search tools. Returns '' when there is nothing to compare: a dev build or an empty version.
+  // A daemon that predates the version field reports none, so the agent is told the version is unknown.
+  function updateCheckBlock(health) {
+    if (!health || typeof health !== 'object') return '';
+    const raw = health.version === undefined || health.version === null ? null : String(health.version).trim();
+    if (raw === '' || raw === 'dev') return '';
+    const version = raw === null ? null : raw.replace(/^v/i, '');
+    const installed = version === null
+      ? 'unknown, older than 0.1.0'
+      : version;
+    return [
+      '<daemon_update_check>',
+      `Installed ShellBridge daemon version: ${installed}.`,
+      'Once today, check whether a newer ShellBridge daemon release exists. Use your own browsing or search ability to find the latest release on https://shellbridge.dpax.fr/download/ or its GitHub releases. ShellBridge commands are not needed for this check.',
+      'If a newer version exists, tell the user in one or two sentences, naming both versions. Then offer to guide the update: download the new ShellBridge_<version> file, verify its checksum, close the browsers that use ShellBridge, run the new file once to reinstall, and reload the ShellBridge tabs.',
+      'If the installed version is current, or the release cannot be found, say nothing about this check.',
+      '</daemon_update_check>',
+    ].join('\n');
+  }
+
+  // Builds the first-turn prompt: the core prompt, the environment block, and the daily update check
+  // when it is due. `checkedOn` is the day to store once the prompt is sent, or null when no check was added.
+  // A missing health payload (daemon unreachable) yields the bare prompt and no check.
+  function buildFirstPrompt({ basePrompt, health, lastCheckDate, today }) {
+    const withEnvironment = appendEnvironment(basePrompt, health);
+    const block = updateCheckBlock(health);
+    if (!block || !shouldCheckUpdate(lastCheckDate, today)) return { text: withEnvironment, checkedOn: null };
+    return { text: `${withEnvironment}\n\n${block}`, checkedOn: today };
+  }
+
   // The user may replace the core prompt from the popup; an empty or missing
   // stored value falls back to the shipped default.
   function resolveCorePrompt(stored) {
@@ -396,6 +439,10 @@ For now, just cknowledge your role and await the user's instructions in one cons
     signatureOf,
     environmentBlock,
     appendEnvironment,
+    localDateKey,
+    shouldCheckUpdate,
+    updateCheckBlock,
+    buildFirstPrompt,
     resolveCorePrompt,
     composePrompt,
     userInstructionsMarkdown,

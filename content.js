@@ -17,10 +17,13 @@
   const EXECUTED_KEY = 'executed';
   const CORE_PROMPT_KEY = 'corePrompt';
   const USER_INSTRUCTIONS_KEY = 'userInstructions';
+  // The local day (YYYY-MM-DD) the update check was last sent; see protocol.buildFirstPrompt.
+  const UPDATE_CHECK_KEY = 'update_check';
   // The first-turn prompt; the popup can replace it, see resolveCorePrompt.
   let corePrompt = protocol.DEFAULT_CORE_PROMPT;
   // Added after the core prompt on the first turn, see composePrompt.
   let userInstructions = '';
+  let lastUpdateCheck = '';
 
   // Take over from a live prior instance in this isolated world, then remove any
   // leftover host element (including a dead instance's notice) before mounting.
@@ -616,6 +619,9 @@
     if (changes[USER_INSTRUCTIONS_KEY]) {
       userInstructions = changes[USER_INSTRUCTIONS_KEY].newValue;
     }
+    if (changes[UPDATE_CHECK_KEY]) {
+      lastUpdateCheck = typeof changes[UPDATE_CHECK_KEY].newValue === 'string' ? changes[UPDATE_CHECK_KEY].newValue : '';
+    }
     if (!changes.enabled) return;
     const nextEnabled = Boolean(changes.enabled.newValue);
     if (nextEnabled === state.enabled) return;
@@ -631,14 +637,33 @@
   // The model has no way to learn the machine it is driving, so the first
   // prompt carries what the daemon reports: OS, shell, working directory and
   // user. An unreachable daemon yields the bare prompt — the environment is
-  // context, never a precondition for sending.
-  async function buildFirstPrompt(basePrompt = corePrompt) {
+  // context, never a precondition for sending. The daily update check rides
+  // along when the daemon answers and no check was sent today.
+  async function buildFirstPrompt(basePrompt) {
+    let health = null;
     try {
       const response = await sendMessage({ type: 'TEST_HEALTH' });
-      if (!response?.ok) return basePrompt;
-      return protocol.appendEnvironment(basePrompt, response.health);
+      if (response?.ok) health = response.health;
     } catch {
-      return basePrompt;
+      // Daemon unreachable: the bare prompt goes out.
+    }
+    return protocol.buildFirstPrompt({
+      basePrompt,
+      health,
+      lastCheckDate: lastUpdateCheck,
+      today: protocol.localDateKey(new Date()),
+    });
+  }
+
+  // Stores the day of a sent update check, so the next first prompt on this day omits it.
+  // Written only after a successful send: a failed insert must not use up the day.
+  function rememberUpdateCheck(day) {
+    if (!day || !contextAlive()) return;
+    lastUpdateCheck = day;
+    try {
+      api.storage.local.set({ [UPDATE_CHECK_KEY]: day }).catch(() => {});
+    } catch {
+      // Dead context; the check simply runs again next time.
     }
   }
 
@@ -668,14 +693,17 @@
   // install prompt all end up carrying the same context.
   async function sendFirstPrompt(basePrompt) {
     setStatus('Sending…');
-    const text = await buildFirstPrompt(basePrompt);
+    const built = await buildFirstPrompt(basePrompt);
     if (dead) return { ok: false, error: 'ShellBridge disconnected' };
-    const url = handoffUrl(text);
+    const url = handoffUrl(built.text);
     if (url) {
+      rememberUpdateCheck(built.checkedOn);
       window.location.href = url;
       return { ok: true, handedOff: true, url };
     }
-    return adapter.insertAndSend(text);
+    const sent = await adapter.insertAndSend(built.text);
+    if (sent.ok) rememberUpdateCheck(built.checkedOn);
+    return sent;
   }
 
   shadow.getElementById('insert').addEventListener('click', async () => {
@@ -724,7 +752,13 @@
 
     let initial;
     try {
-      initial = api.storage.local.get({ enabled: false, [EXECUTED_KEY]: {}, [CORE_PROMPT_KEY]: '', [USER_INSTRUCTIONS_KEY]: '' });
+      initial = api.storage.local.get({
+        enabled: false,
+        [EXECUTED_KEY]: {},
+        [CORE_PROMPT_KEY]: '',
+        [USER_INSTRUCTIONS_KEY]: '',
+        [UPDATE_CHECK_KEY]: '',
+      });
     } catch {
       markDead();
       return;
@@ -736,6 +770,7 @@
         state.enabled = Boolean(stored.enabled);
         corePrompt = protocol.resolveCorePrompt(stored[CORE_PROMPT_KEY]);
         userInstructions = stored[USER_INSTRUCTIONS_KEY];
+        lastUpdateCheck = typeof stored[UPDATE_CHECK_KEY] === 'string' ? stored[UPDATE_CHECK_KEY] : '';
         const saved = stored[EXECUTED_KEY];
         executed = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
         updateIndicator();
