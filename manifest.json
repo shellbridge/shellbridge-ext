@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkQtUjAsXPcr92T1+ChSndAMX4ccQ0JSzGjUn3LzWKnk9LtZx2uSTWQjf16h/j3FqBcK9lR8IFEzejKy/lRYTHGhdML//b27K4LobKF/Zc2A9xfAWy8PWHlRziaPjMKd0SHRAdRaQfWUeB8QWdeFlmam1eUWphZqeiby5O3jfF64rlNPcTYT+21aC6Qa0rd1mTm4FUwOogiGzAkIpeeLqveT27bTzQM7hySX1IHgQu4QJpCJYOZwja6uSHyz3cyMVtfewmZKpo1pEed8YnHj1jHge4W3GQsIR7cCsIp5OrDiRWBeDFtjonGSguPHI4u10eaNHDhQxA+0ndQaA0OnkxwIDAQAB",
   "name": "ShellBridge",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Bridge web chat models (Gemini, ChatGPT, Claude, DeepSeek, Copilot) to your local shell through the ShellBridge daemon.",
   "homepage_url": "https://shellbridge.dpax.fr/",
   "icons": {
