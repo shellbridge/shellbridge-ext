@@ -23,6 +23,7 @@ const {
   goalClearQualifies,
   buildGoalCheck,
   prunePrompted,
+  panelButtonState,
 } = require('../adapters/protocol.js');
 
 // --- batching ---------------------------------------------------------------
@@ -785,6 +786,52 @@ test('prunePrompted drops stale entries and caps the map', () => {
   assert.deepEqual(prunePrompted(null, now), {});
   assert.deepEqual(prunePrompted([1, 2], now), {});
   assert.deepEqual(prunePrompted({ bad: 'nope', ok: { at: now } }, now), { ok: { at: now } });
+});
+
+// --- the panel button -------------------------------------------------------
+
+// Send Core Prompt until the conversation has its core prompt, then Stop. Stop
+// stays for the whole conversation and is enabled only while a goal is set,
+// because clearing that goal is the only thing it can do.
+test('an unprompted conversation offers Send Core Prompt', () => {
+  assert.deepEqual(panelButtonState({ prompted: false, goalActive: false }), {
+    show: 'insert',
+    disabled: false,
+    label: 'Send Core Prompt',
+    title: null,
+  });
+  // A goal left over from another conversation cannot enable it.
+  assert.equal(panelButtonState({ prompted: false, goalActive: true }).show, 'insert');
+});
+
+test('a prompted conversation keeps Stop, disabled while no goal is set', () => {
+  const idle = panelButtonState({ prompted: true, goalActive: false });
+  assert.equal(idle.show, 'stop');
+  assert.equal(idle.disabled, true);
+  assert.equal(idle.label, 'Stop');
+  // The reason a Stop cannot be pressed is visible, not just implied by grey.
+  assert.equal(idle.title, 'No goal is set');
+
+  const active = panelButtonState({ prompted: true, goalActive: true });
+  assert.equal(active.show, 'stop');
+  assert.equal(active.disabled, false);
+  assert.equal(active.title, null);
+});
+
+test('a Stop the daemon has not confirmed says so and stays disabled', () => {
+  const stopping = panelButtonState({ prompted: true, goalActive: true, forcedClear: true });
+  assert.equal(stopping.show, 'stop');
+  assert.equal(stopping.disabled, true);
+  assert.equal(stopping.label, 'Stopping…');
+  assert.equal(stopping.title, null);
+});
+
+test('sending the prompt keeps Send Core Prompt, disabled, in both states', () => {
+  for (const prompted of [false, true]) {
+    const state = panelButtonState({ prompted, goalActive: true, sendingPrompt: true });
+    assert.equal(state.show, 'insert', `prompted=${prompted}`);
+    assert.equal(state.disabled, true, `prompted=${prompted}`);
+  }
 });
 
 test('the default core prompt documents ids, timeout and the goal tool', () => {

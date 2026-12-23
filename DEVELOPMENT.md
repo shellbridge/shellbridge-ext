@@ -55,7 +55,7 @@ Adapters live in `extension/adapters/`:
 | Provider | Composer | Send control | Responses |
 | --- | --- | --- | --- |
 | Gemini | `rich-textarea .ql-editor[contenteditable="true"]` | `button.send-button`, localized `aria-label` | `model-response`; signed-in only, since the signed-out page keeps no conversation |
-| ChatGPT | `#prompt-textarea`, `#mobile-composer-prompt`, `[data-composer-input]` | `button[type="submit"]` or primary-action icon | `data-turn` / `data-markdown-text-style`; logged-out fallback reads code blocks containing `<shell_call>` |
+| ChatGPT | `#prompt-textarea`, `#mobile-composer-prompt`, `[data-composer-input]` | `button[type="submit"]` or primary-action icon; on the octane build the shared `button[data-composer-primary-action]` is submitted through `form.requestSubmit` | `data-turn` / `data-markdown-text-style`; logged-out fallback reads code blocks containing `<shell_call>`; user turns are `[data-message-author-role="user"]`, `[data-user-message-bubble]` |
 | DeepSeek | `textarea[name="search"]` | `div[role="button"].ds-button--primary` | Prompt handed off from `www.deepseek.com` through the URL fragment |
 | Copilot | Lexical `contenteditable` (`data-lexical-editor="true"`) | `div[data-composer-send-slot]` on the cloud shell | `data-message-id`; user turns never executed |
 | Claude | tiptap/ProseMirror `div[data-testid="chat-input"][contenteditable="true"]` inside `[data-cds-part="composer-card"]` | `[data-cds-part="send-slot"] button` (native `disabled`, glyph is a span so the icon search misses it) | `[data-testid="assistant-message"]`; signed by `data-turn-key` because the transcript is virtualized, and `data-is-streaming` is the streaming flag |
@@ -99,6 +99,48 @@ what lets an unconfirmed send be retried once instead of dropped. A provider opt
 `userTurnSelector` (its user turns) and `userTurnTextSelector` (the node inside a turn that holds the
 message when the turn wraps more than the text). A provider that declares neither returns `null`,
 which is "cannot tell" — never "absent", since reading unknown as absent would send a result twice.
+Every provider except DeepSeek and Copilot declares its turns.
+
+Both sides of the comparison go through `stripShellTags`, which removes `<shell_call …>`,
+`<shell_goal …>` and `<shell_result …>` and their closing tags. A markdown renderer that turns one of
+those into an element deletes the markup from the shown turn, and a comparison that kept it would
+call every landed message absent — a duplicate send now that a retry exists. A needle that is nothing
+but tags has no text left to compare and answers `null` rather than "absent".
+
+`hasCorePrompt` reads the same turns for the one tag every core prompt carries, `<shell_call>` (a
+delivered result only ever carries `<shell_result>`). It is what keeps Stop on the panel after a
+reload on a path the URL map never recorded; `null` again means the provider cannot tell.
+
+### Send channels and their errors
+
+A control is activated through exactly one channel, chosen before anything is dispatched:
+
+- `form.requestSubmit(button)` when the provider declares `submitViaFormSelector` and the candidate
+  matches it, is `type="submit"`, and its `form` has `requestSubmit`. ChatGPT's octane build
+  (`chatgpt.com/uc/<uuid>`) reads the `SubmitEvent`'s own `submitter` and expects `target` to be the
+  form, which a synthetic click never produces. A synchronous throw from `requestSubmit` dispatched
+  nothing, so that one control falls back to a click.
+- the pointer + mouse + click sequence (`clickElement`) otherwise.
+
+Never both for one activation: a click that did submit but could not be confirmed would be submitted
+a second time by a `requestSubmit`.
+
+A failure that never activated a control says which part was missing, and returns the facts about
+the page it saw:
+
+| End of the loop | Result |
+| --- | --- |
+| no editor now | `Editor not found` |
+| nothing was ever activated, Enter not tried | `Send control is disabled or missing` |
+| nothing was ever activated, Enter was tried | `Composer ignored Enter` |
+| something was activated, draft still there | `Composer did not submit`, `retryable: true` |
+
+Only the last one is retryable: the draft is still in the composer, so the transcript can decide
+whether it landed. The other three are a provider problem no retry can fix. Every failure carries a
+`facts` object — `activated`, `enterTried`, `wasStreaming`, each candidate's `tag`/`type`/`aria`/
+`disabled`/`visible`/`inComposer`/`hasForm`/`canRequestSubmit`, and the editor's markup flags — so the
+one `[ShellBridge:send]` line `content.js` writes for it explains itself. `base.js` only logs what it
+swallows, so it returns the facts instead of logging a second line.
 
 ### The goal reminder and Stop
 
@@ -145,11 +187,35 @@ batch in flight stops after its current reply (`abortBatch`) without pasting its
 (`stopped`). The calls it did finish are recorded `aborted`, so no later scan runs them again. No
 latch is needed: `Exec` refuses every later call with *No goal set*.
 `retryForcedClear` reads the goal back (`GOAL_GET → GOAL_CLEAR → GOAL_GET`) instead of trusting the
-clear, because the daemon may be restarting; the tick keeps retrying for 60 s. The panel button is
-driven by `renderPanelButton()` off the persisted `promptedConversations` map: **Send Core Prompt**
-until the core prompt is sent for the conversation, then **Stop**; after a confirmed Stop the entry
-is dropped and the button returns. `markPromptSent` records a conversation, and `syncRoute` carries
-that to the id a fresh chat lands on (`/new → /chat/<uuid>`, `/app → /app/<id>`).
+clear, because the daemon may be restarting; the tick keeps retrying for 60 s.
+
+**The panel button** is a pure decision, `protocol.panelButtonState`, rendered by
+`renderPanelButton()`:
+
+- **Send Core Prompt** until the conversation has its core prompt;
+- then **Stop** for the whole remaining conversation. It is *enabled only while a goal is set*,
+  because clearing that goal is the only thing it can do, and a disabled Stop carries a `No goal is
+  set` title so the reason is visible rather than only grey;
+- while a Stop is unconfirmed it reads *Stopping…* and stays disabled.
+
+`goalActive` — not the `prompted` map — is what drives the enabled state, and only a **successful**
+`GOAL_GET` changes it. A model that clears its goal to finish a task disables Stop and no longer
+removes it; a `!goal.ok` answer (the daemon down or restarting) leaves the state untouched, so a
+blip never removes the button; a confirmed Stop disables it and keeps the conversation prompted.
+
+What keeps the button on the panel is the conversation's core prompt, tracked twice:
+
+- the persisted `promptedConversations` map is the fast path. `markPromptSent` records a
+  conversation (and resets `goalActive`, since a new prompt is a new run), and `followRoute` carries
+  that one hop to the id a fresh chat lands on (`/new → /chat/<uuid>`, `/app → /app/<id>`);
+- the transcript is the authority. `confirmPromptedFromTranscript()` adopts a conversation whose
+  `hasCorePrompt()` is `true`, without resetting the run the way `markPromptSent` does. Both run from
+  `syncRoute`, on every scan and goal tick, so a reload on `/uc/<uuid>`, a multi-hop route change and
+  a fresh tab on an existing conversation all show Stop.
+
+After a reload there is nothing in memory to say whether a goal is set, so `refreshGoalState()`
+reads it: called by `checkDaemonHealth` (every 5 s while the daemon answers, visible tab only) and by
+`init()` when the conversation is already prompted.
 
 ### Conversation ids
 

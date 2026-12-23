@@ -172,6 +172,9 @@
   let reminderState = {};
   // A Stop the daemon has not confirmed yet: the goal is read back rather than assumed cleared.
   let forcedClear = null;
+  // Whether the daemon has a goal for the conversation at hand. Stop is enabled only while one is
+  // set, and it is the goal — not the prompted map — that a clear removes.
+  let goalActive = false;
   // A Stop clicked mid-batch: the rest of the snapshot is recorded 'aborted' and nothing is delivered.
   let abortBatch = false;
   // A Stop landed while a batch was running: its collected results are not pasted back.
@@ -240,16 +243,28 @@
     return Boolean(prompted[adapter.getConversationId()]);
   }
 
-  // The panel shows one button at a time: Send Core Prompt until the core prompt is sent, then Stop.
-  // A Stop the daemon has not confirmed yet keeps saying so, so the user is never told it worked.
+  // The panel shows one button at a time: Send Core Prompt until the core prompt is sent, then Stop,
+  // which stays for the whole conversation and is enabled only while a goal is set. A Stop the daemon
+  // has not confirmed yet keeps saying so, so the user is never told it worked.
   function renderPanelButton() {
-    // One button at a time: while the prompt is going out, Send Core Prompt stays and is disabled.
-    const sent = promptSentHere() && !sendingPrompt;
-    insertButton.hidden = sent;
-    stopButton.hidden = !sent;
-    insertButton.disabled = sendingPrompt;
-    stopButton.disabled = Boolean(forcedClear) || sendingPrompt;
-    stopButton.textContent = forcedClear ? 'Stopping…' : 'Stop';
+    const button = protocol.panelButtonState({
+      prompted: promptSentHere(),
+      goalActive,
+      sendingPrompt,
+      forcedClear: Boolean(forcedClear),
+    });
+    const showsStop = button.show === 'stop';
+    insertButton.hidden = showsStop;
+    stopButton.hidden = !showsStop;
+    // Only the visible button carries state; the hidden one is reset so a disabled flag can never
+    // linger onto it and leave the panel's only button dead.
+    insertButton.disabled = showsStop ? false : button.disabled;
+    stopButton.disabled = showsStop ? button.disabled : false;
+    const target = showsStop ? stopButton : insertButton;
+    target.textContent = button.label;
+    // A disabled Stop says why it cannot be pressed instead of only looking dead.
+    if (button.title) stopButton.title = button.title;
+    else stopButton.removeAttribute('title');
   }
 
   function showNotice() {
@@ -271,7 +286,8 @@
     // A dead instance cannot confirm a delivery; its placeholder entries stay
     // recorded as 'pending_delivery', which never re-offers the call.
     pendingDeliveries.length = 0;
-    // A released instance owns no run state; the persisted `prompted` map is what survives it.
+    // A released instance owns no run state; the persisted `prompted` map is what survives it, and
+    // `goalActive` is left alone until the next instance re-reads the goal.
     forcedClear = null;
     abortBatch = false;
     stopped = false;
@@ -357,6 +373,28 @@
       }
     }
     updateIndicator();
+    // Nothing else tells a freshly loaded page whether a goal is still set, so the goal is read on
+    // the same cadence that proves the daemon is there to answer.
+    if (daemonConnected) refreshGoalState();
+  }
+
+  // Learns from the daemon whether this conversation has a goal, which a freshly loaded page cannot
+  // know on its own. A daemon that does not answer leaves the state alone: a blip must never remove
+  // the Stop the user is relying on.
+  async function refreshGoalState() {
+    if (dead || goalPending || !contextAlive()) return;
+    goalPending = true;
+    try {
+      const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: adapter.getConversationId() });
+      if (dead || !goal?.ok) return;
+      goalActive = Boolean(goal.set);
+      renderPanelButton();
+    } catch (error) {
+      // Unreachable daemon: the next health tick asks again.
+      log.error('goal', 'Reading the goal for the panel failed; Stop keeps its current state', error);
+    } finally {
+      goalPending = false;
+    }
   }
 
   function entryAt(entry) {
@@ -415,6 +453,8 @@
     abortBatch = false;
     stopped = false;
     forcedClear = null;
+    // A new prompt is a new run: whatever goal the previous one left is not this one's.
+    goalActive = false;
     responseSample = null;
     lastCallToken = null;
     // A fresh chat moves to its own URL on the first message; the id it lands on is prompted too.
@@ -423,26 +463,56 @@
     renderPanelButton();
   }
 
-  // The URL may move the chat to its own conversation id (/new -> /chat/<uuid>, /app -> /app/<id>,
-  // or a fresh Copilot chat). The panel follows it, and a prompted fresh path marks its successor.
-  function syncRoute() {
-    if (!promptSentWatch) {
-      renderPanelButton();
-      return;
-    }
+  // The URL moved a fresh chat to its own conversation id (/new -> /chat/<uuid>, /app -> /app/<id>).
+  // The id the chat landed on is the one prompted and the fresh path it left is not: leaving both
+  // would offer Stop on a path that no longer holds the conversation. The watch covers one hop only,
+  // so what survives a reload and a multi-hop route change is the transcript check below.
+  function followRoute() {
+    if (!promptSentWatch) return;
     const conversationId = adapter.getConversationId();
-    if (!conversationId || conversationId === promptSentWatch.from) {
-      renderPanelButton();
-      return;
-    }
-    // The id the chat landed on is the one prompted, and the fresh path it left is not: leaving both
-    // would offer Stop on a path that no longer holds the conversation.
+    if (!conversationId || conversationId === promptSentWatch.from) return;
     const { from } = promptSentWatch;
     promptSentWatch = null;
     if (!prompted[conversationId]) prompted[conversationId] = { at: Date.now() };
     delete prompted[from];
     prompted = protocol.prunePrompted(prompted, Date.now());
     persistPrompted();
+  }
+
+  // How often a conversation the map does not know is re-read from the transcript. The check walks
+  // every user turn, so it is not run on every mutation; it must anyway be slow enough that a
+  // thousand-character prompt scrolling into view cannot be missed between two checks — and only an
+  // unprompted conversation pays it.
+  const PROMPT_PROBE_MS = 2000;
+  const lastPromptProbe = {};
+
+  // The transcript is the authority on whether this conversation has its core prompt; the URL map is
+  // only the fast path. Adopting from the transcript is what makes Stop survive a reload on a path
+  // the map never saw (/uc/<uuid>), a route that moved more than once, and a fresh tab opened on an
+  // existing conversation. It is not a new run, so nothing is reset the way markPromptSent resets it.
+  function confirmPromptedFromTranscript() {
+    if (dead || promptSentHere()) return;
+    const conversationId = adapter.getConversationId();
+    const now = Date.now();
+    if (now - (lastPromptProbe[conversationId] ?? 0) < PROMPT_PROBE_MS) return;
+    lastPromptProbe[conversationId] = now;
+    let hasPrompt = null;
+    try {
+      hasPrompt = adapter.hasCorePrompt?.() ?? null;
+    } catch (error) {
+      log.error('content', 'Reading the transcript for the core prompt threw; the persisted map decides', error);
+      hasPrompt = null;
+    }
+    if (hasPrompt !== true) return;
+    prompted[conversationId] = { at: now };
+    prompted = protocol.prunePrompted(prompted, now);
+    persistPrompted();
+  }
+
+  // Runs on every scan and goal tick: follow a fresh chat's move, then let the transcript correct the map.
+  function syncRoute() {
+    followRoute();
+    confirmPromptedFromTranscript();
     renderPanelButton();
   }
 
@@ -900,10 +970,13 @@
         signature: candidate.signature,
         goalText: candidate.cmd,
       };
+      goalActive = true;
     } else {
       delete reminderState[conversationId];
       goalOrigin = null;
+      goalActive = false;
     }
+    renderPanelButton();
     return {
       exitCode: 0,
       output: candidate.action === 'set' ? `Goal set: ${candidate.cmd}` : 'Goal cleared.',
@@ -1128,38 +1201,46 @@
     }
   }
 
-  // The goal is proven gone: the run is over, so the panel offers Send Core Prompt again and the
-  // reminder state for the stopped conversation goes with it.
+  // The goal is proven gone: the run is over, so Stop becomes disabled. The conversation keeps its
+  // core prompt, so the button stays Stop rather than returning to Send Core Prompt, and the
+  // reminder state for the stopped conversation goes with the goal.
   function confirmStopped(conversationId) {
     forcedClear = null;
-    delete prompted[conversationId];
+    goalActive = false;
     delete reminderState[conversationId];
     goalOrigin = null;
-    persistPrompted();
     renderPanelButton();
   }
 
   // Reads the goal back after a clear rather than trusting the clear: the daemon may be restarting, so
-  // "cleared" is only proven by a read that finds no goal. Gives up after FORCED_CLEAR_MS and returns
+  // "cleared" is only proven by a read that finds no goal. A successful read is also what the panel's
+  // enabled state follows, since it is the same question. Gives up after FORCED_CLEAR_MS and returns
   // true when the goal is gone.
+  function goalRead(reply) {
+    return reply?.ok ? Boolean(reply.set) : null;
+  }
+
   async function retryForcedClear() {
     if (!forcedClear) return true;
     const { conversationId, until } = forcedClear;
-    const goalGone = (reply) => Boolean(reply?.ok) && !reply.set;
     try {
       const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
       if (dead) return false;
-      if (goalGone(goal)) {
+      const reading = goalRead(goal);
+      if (reading !== null) goalActive = reading;
+      if (reading === false) {
         confirmStopped(conversationId);
         return true;
       }
-      if (goal?.ok && goal.set) {
+      if (reading === true) {
         const cleared = await sendMessage({ type: 'GOAL_CLEAR', conversation_id: conversationId });
         if (dead) return false;
         if (cleared?.ok) {
           const check = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
           if (dead) return false;
-          if (goalGone(check)) {
+          const recheck = goalRead(check);
+          if (recheck !== null) goalActive = recheck;
+          if (recheck === false) {
             confirmStopped(conversationId);
             return true;
           }
@@ -1268,15 +1349,20 @@
     try {
       const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
       if (dead) return;
-      if (!goal?.ok || !goal.set) {
-        // No goal: the run is over (the model cleared it, or another tab did), so the panel offers
-        // Send Core Prompt again. The backoff entry goes with it.
+      // A daemon that is down or restarting answers "no goal" without knowing one: it must never
+      // remove the stop the user is relying on. Only a successful read decides.
+      const reading = goalRead(goal);
+      if (reading === null) return;
+      if (reading !== goalActive) {
+        goalActive = reading;
+        renderPanelButton();
+      }
+      if (!reading) {
+        // No goal: the run is over (the model cleared it, or another tab did), so Stop is disabled.
+        // The conversation keeps its core prompt, so the button stays Stop, and the backoff entry
+        // goes with the goal.
         delete reminderState[conversationId];
         goalOrigin = null;
-        if (prompted[conversationId]) {
-          delete prompted[conversationId];
-          persistPrompted();
-        }
         return;
       }
       // Re-check everything the await could have invalidated, the Stop included.
@@ -1547,7 +1633,11 @@
         executed = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
         prompted = protocol.prunePrompted(stored[PROMPTED_KEY], Date.now());
         updateIndicator();
+        // A reloaded page knows the conversation had its core prompt from the map or the transcript,
+        // but not whether a goal is still set: Stop's enabled state is read from the daemon.
+        syncRoute();
         checkDaemonHealth();
+        if (promptSentHere()) refreshGoalState();
         observe();
         const handoff = takeHandoffPrompt();
         if (handoff) {

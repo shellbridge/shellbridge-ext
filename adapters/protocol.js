@@ -449,6 +449,28 @@ For now, only acknowledge your role and await the user's instructions in one con
     ].join('\n');
   }
 
+  // Send Core Prompt until the conversation has its core prompt, then Stop. Stop
+  // stays visible for the whole conversation and is enabled only while a goal is
+  // set, since clearing that goal is the only thing it can do. A Stop the daemon
+  // has not confirmed yet says so and stays disabled. `label` is what a disabled
+  // Stop explains in its tooltip.
+  const STOP_DISABLED_TITLE = 'No goal is set';
+
+  function panelButtonState({ prompted, goalActive, sendingPrompt = false, forcedClear = false }) {
+    // One button at a time: while the prompt is going out, Send Core Prompt
+    // stays and is disabled.
+    if (sendingPrompt || !prompted) {
+      return { show: 'insert', disabled: Boolean(sendingPrompt), label: 'Send Core Prompt', title: null };
+    }
+    if (forcedClear) return { show: 'stop', disabled: true, label: 'Stopping…', title: null };
+    return {
+      show: 'stop',
+      disabled: !goalActive,
+      label: 'Stop',
+      title: goalActive ? null : STOP_DISABLED_TITLE,
+    };
+  }
+
   // The persisted sent-core-prompt map: conversationId -> { at }. Keeps only
   // well-formed entries, drops the ones older than `maxAgeMs` and, past
   // `maxEntries`, the oldest. A corrupt stored value yields {}.
@@ -669,6 +691,7 @@ For now, only acknowledge your role and await the user's instructions in one con
     PROMPTED_MAX_ENTRIES,
     goalReminderCooldown,
     reminderCounter,
+    panelButtonState,
     goalReminderDue,
     llmSettled,
     goalClearQualifies,

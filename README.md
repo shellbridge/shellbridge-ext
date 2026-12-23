@@ -66,7 +66,7 @@ flowchart LR
 2. Load the extension in `chrome://extensions`.
 3. Open the popup and click **Test Connection**.
 4. Turn **ShellBridge ON**.
-5. Open a supported provider and click **Send Core Prompt** in the panel. Once it has been sent the button becomes **Stop**, which ends the run at any time.
+5. Open a supported provider and click **Send Core Prompt** in the panel. Once it has been sent the button becomes **Stop** and stays for the rest of the conversation. Stop is enabled while a goal is set, and ends the run at any time; with no goal it is greyed out.
 
 ---
 
@@ -185,13 +185,13 @@ Every write and send is checked, not assumed.
 
 | Area | Guarantee |
 | --- | --- |
-| Send | The click is a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a large paste gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. |
+| Send | Each control is activated through exactly one channel: the composer form's own `requestSubmit` where the provider's submit handler only accepts that (ChatGPT's octane build), otherwise a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a large paste gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. A send that never reached a control says so instead, and either way the `[ShellBridge:send]` console line carries what the page looked like: the candidates it found and the editor it wrote to. |
 | Paste | The result must appear **exactly once** in the composer (whitespace ignored). A doubled write is cleared and rewritten through another channel, or reported as an error. A doubled `<shell_result>` is never sent. |
 | Batching | A response may carry several calls: one fenced block each, or several calls in one block. They run one at a time in the order given and all their results are pasted back together in **one** message, matched by `id`. A batch is capped at **6 calls / 32K** result characters; the rest stay pending and run after the model replies. A flagged call keeps its own approval card and the batch continues once it is decided. |
 | Execution | A `shell_call` runs only after the set of pending calls is unchanged across **two scans**. |
 | Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. One call rendered twice on the page is run **once**, even when both copies are seen in the same scan, so it can never get two results. |
 | Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set, a goal check asks the model to finish, continue or clear it — but only once the model is genuinely idle: nothing streaming, the newest reply has stopped growing for 6 s, no command, approval, queued result or draft is in the way. Reminders back off **20 s → 30 s → 40 s …** (5 min cap) per goal, and a clearance anywhere in the transcript is honoured before any reminder. |
-| Stop | Once the core prompt is sent, the panel's button becomes a red **Stop**. It clears the goal immediately (approval denied, queued results dropped, the rest of a running batch not run) and stops shell work without touching the chat's own stop control. Until the daemon confirms the clear the button reads *Stopping…*; a daemon that is down is retried for 60 s. After a confirmed Stop the button returns to **Send Core Prompt**. |
+| Stop | Once the core prompt is sent, the panel's button becomes a red **Stop** and stays for the rest of that conversation. It is enabled only while a goal is set, since clearing that goal is the only thing it can do; with no goal it is greyed out and says *No goal is set*. It clears the goal immediately (approval denied, queued results dropped, the rest of a running batch not run) and stops shell work without touching the chat's own stop control. Until the daemon confirms the clear the button reads *Stopping…*; a daemon that is down is retried for 60 s. After a confirmed Stop — or a goal the model cleared itself — the button stays **Stop**, disabled, until the next goal is set. A reload or a route change keeps it, because the conversation's core prompt is read back from the transcript and the goal from the daemon. |
 | Running panel | While a command runs, a card shows the command, cwd, id, timeout and a live elapsed time. |
 | Scan loop | Leading-edge debounced, so a continuously mutating page cannot starve it. |
 | Environment | The first prompt gets an `<environment>` block: OS, arch, shell, workspace, user. Omitted when the daemon is unreachable. |
@@ -207,7 +207,9 @@ Every write and send is checked, not assumed.
 | Test Connection says the host is missing | Run `ShellBridge.exe` (Windows) or `shellbridge install` (Linux, macOS), then test again. |
 | Status dot is red | The daemon is not reachable. Check the install with `shellbridge status`. |
 | Status dot is grey | ShellBridge is OFF. Turn it ON. |
-| *Composer did not submit* | The result did not reach the chat: the composer did not empty, the provider did not start generating, and the result was not found as a user turn — then one retry also failed. Reload the page and let the model continue; the command is not run again. |
+| *Composer did not submit* | The result did not reach the chat: the composer did not empty, the provider did not start generating, and the result was not found as a user turn — then one retry also failed. Reload the page and let the model continue; the command is not run again. The console line shows what the page looked like, which is what makes the next attempt worth reporting. |
+| *Send control is disabled or missing* | No send control on the page could be pressed: the build changed, or the composer never enabled its button. Reload the page; if it repeats, the console line's `facts` list the candidates found so the selectors can be corrected. |
+| *Composer ignored Enter* | There was no send control to press, so Enter was sent to the composer and nothing happened. Reload the page; the console line's `facts` show whether a control existed at all. |
 | *Reload this page to reconnect* | The tab is stale after a reload or update. Reload the page. |
 | Command is blocked | Choose **Deny**, **Whitelist This Path**, or **Approve & Run**. |
 | A whitelisted path stopped working | Whitelisted paths expire after 15 days unused. Add the path again from the popup. |

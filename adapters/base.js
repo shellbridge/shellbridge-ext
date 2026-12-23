@@ -30,6 +30,15 @@
   // on: a long message is compared by its tail, which identifies it well enough
   // and keeps a large paste from being searched in full on every poll.
   const HAS_USER_TURN_TAIL_CHARS = 200;
+  // The tags of every ShellBridge block, closing ones included. A renderer that
+  // consumes one into its own element removes the markup and keeps the body, so
+  // a comparison that kept the tags would read a landed message as absent and
+  // send it twice.
+  const SHELL_TAG_PATTERN = /<\/?shell_(?:call|goal|result)\b[^>]*>/gi;
+  // The core prompt always carries a call — the popup warns about a saved one
+  // that does not — and a delivered result never does, so this one tag tells the
+  // two apart in a user turn.
+  const CORE_PROMPT_MARKER = /<shell_call\b/i;
   // How far up from the composer the structural send-button search walks.
   const COMPOSER_ANCESTOR_DEPTH = 12;
   // The wrapper that owns a provider's composer and its send control when the
@@ -412,6 +421,14 @@
     return String(value || '').replace(/\s+/g, '');
   }
 
+  // The text without its ShellBridge tags. A markdown renderer may consume a
+  // `<shell_call …>` block into its own element and keep only the body, so the
+  // tags are removed from both sides of every transcript comparison: what is
+  // compared is what such a renderer would show.
+  function stripShellTags(text) {
+    return String(text || '').replace(SHELL_TAG_PATTERN, '');
+  }
+
   function countOccurrences(haystack, needle) {
     if (!needle) return 0;
     let count = 0;
@@ -587,6 +604,78 @@
     return nodes;
   }
 
+  function attempt(fn, fallback = null) {
+    try {
+      return fn();
+    } catch {
+      return fallback;
+    }
+  }
+
+  // An activated control is submitted through its form when the provider says
+  // that is the only gesture its handler honours. `requestSubmit(button)`
+  // produces the exact shape a React `onSubmit` reads (`target` the form,
+  // `submitter` the button), which a synthetic click may never reach. The
+  // channel is chosen per control before anything is dispatched: a click that
+  // did submit but could not confirm would be submitted twice by a later
+  // requestSubmit, and the reverse, so a control is never sent through both.
+  // Null means "not this channel", and the caller clicks instead.
+  function submitThroughForm(button, selector) {
+    const matches = attempt(() => button.matches?.(selector), false);
+    if (!matches) return null;
+    if (attempt(() => button.type, '') !== 'submit') return null;
+    const form = attempt(() => button.form, null);
+    if (typeof form?.requestSubmit !== 'function') return null;
+    return () => form.requestSubmit(button);
+  }
+
+  // A send that fails returns the facts about the page it failed on, so the one
+  // log line content.js already writes for a failure explains itself. Every
+  // access is optional and guarded: a shim or an unexpected node must never turn
+  // a send failure into a throw. `aria` is sliced because a localized tooltip can
+  // be a whole sentence.
+  const FACTS_TEXT_CHARS = 40;
+
+  function sendFacts({
+    activated,
+    enterTried,
+    wasStreaming,
+    editor,
+    editorSelector,
+    sendButtonSelector,
+    sendDisabledSelector,
+    scopeSelector,
+  }) {
+    const short = (value) => {
+      const text = attempt(() => String(value ?? ''), '');
+      return text.length > FACTS_TEXT_CHARS ? `${text.slice(0, FACTS_TEXT_CHARS)}…` : text;
+    };
+    const live = attempt(() => findEditor(editorSelector), editor);
+    const describe = (button) => ({
+      tag: short(attempt(() => button.tagName, '')),
+      type: short(attempt(() => button.type, '')),
+      aria: short(attempt(() => button.getAttribute?.('aria-label'), '')),
+      disabled: attempt(() => Boolean(button.disabled), null),
+      ariaDisabled: short(attempt(() => button.getAttribute?.('aria-disabled'), '')),
+      visible: attempt(() => isVisible(button), null),
+      inComposer: attempt(() => button === editor || Boolean(editor?.contains?.(button)), false),
+      hasForm: attempt(() => Boolean(button.form), false),
+      canRequestSubmit: attempt(() => typeof button.form?.requestSubmit === 'function', false),
+    });
+    return {
+      activated,
+      enterTried,
+      wasStreaming,
+      candidates: attempt(() => sendButtons(sendButtonSelector, live, scopeSelector).map(describe), []),
+      editor: {
+        tag: short(attempt(() => live?.tagName, '')),
+        role: short(attempt(() => live?.getAttribute?.('role'), '')),
+        composerInput: attempt(() => Boolean(live?.closest?.('[data-composer-input]')), false),
+        chatgptComposer: attempt(() => Boolean(live?.closest?.('[data-chatgpt-composer]')), false),
+      },
+    };
+  }
+
   function createAdapter(config) {
     const {
       name,
@@ -624,6 +713,10 @@
       // more than the text. A provider that declares neither cannot tell.
       userTurnSelector,
       userTurnTextSelector,
+      // The send control whose submit handler only runs for the form's own
+      // submit event, so a synthetic click is ignored. Declaring it makes the
+      // activation call `form.requestSubmit(button)` instead of clicking.
+      submitViaFormSelector,
     } = config;
 
     return {
@@ -853,6 +946,22 @@
               isVisible(button),
           );
         };
+        // One channel per activation, chosen before anything is dispatched. A
+        // requestSubmit that throws synchronously dispatched nothing, so that
+        // one control still gets its click.
+        const activateSendControl = (button) => {
+          const viaForm = submitViaFormSelector ? submitThroughForm(button, submitViaFormSelector) : null;
+          if (!viaForm) {
+            clickElement(button);
+            return;
+          }
+          try {
+            viaForm();
+          } catch (error) {
+            log.error('adapter', `requestSubmit on the ${name} send control threw; falling back to a click`, error);
+            clickElement(button);
+          }
+        };
         const deadline = Date.now() + Math.max(SEND_DEADLINE_MS, confirmMs * 2 + 500);
         while (Date.now() < deadline) {
           // Every candidate is considered, not just the first: providers keep
@@ -870,7 +979,7 @@
             tried.add(button);
             buttonTried = true;
             activated = true;
-            clickElement(button);
+            activateSendControl(button);
             if (await waitForSubmit(editorSelector, confirmMs, wasStreaming, isStreaming)) {
               return { ok: true, error: null };
             }
@@ -894,15 +1003,32 @@
           if (activated || enterTried) break;
           await new Promise((resolve) => setTimeout(resolve, SEND_POLL_MS));
         }
+        // The facts are built at the end, not carried through the loop, so they
+        // describe the page as it is when the failure is reported. Every access
+        // inside sendFacts is guarded: a probe that threw here would hide the
+        // very error it explains.
+        const facts = () => sendFacts({
+          activated,
+          enterTried,
+          wasStreaming,
+          editor,
+          editorSelector,
+          sendButtonSelector,
+          sendDisabledSelector,
+          scopeSelector: composerScopeSelector,
+        });
         // Nothing cleared the composer: report it honestly instead of leaving
-        // the draft silently unsent. The draft is still there and sending it
-        // again cannot duplicate it, so the caller may retry this one; a
-        // missing control is a provider problem that a retry cannot fix.
+        // the draft silently unsent. A control that was never activated is a
+        // provider problem that no retry can fix, and saying which one it was
+        // tells the reader what to check; only an activated control leaves the
+        // draft where the transcript can confirm it.
         const live = findEditor(editorSelector);
-        if (live && editorText(live).trim()) {
-          return { ok: false, error: 'Composer did not submit', retryable: true };
+        if (!live) return { ok: false, error: 'Editor not found', facts: facts() };
+        if (!activated && !enterTried) {
+          return { ok: false, error: 'Send control is disabled or missing', facts: facts() };
         }
-        return { ok: false, error: 'Send button not found' };
+        if (!activated) return { ok: false, error: 'Composer ignored Enter', facts: facts() };
+        return { ok: false, error: 'Composer did not submit', retryable: true, facts: facts() };
       },
 
       // Whether the page already shows `text` as a user turn. It matters on a
@@ -915,12 +1041,29 @@
       // caller must never read unknown as absent and send a result twice.
       hasUserTurn(text) {
         if (!userTurnSelector) return null;
-        const needle = normalizedText(String(text || '')).slice(-HAS_USER_TURN_TAIL_CHARS);
+        // Both sides lose their tags: a renderer that turns <shell_call …> into
+        // an element deletes the markup from the shown turn, and a comparison
+        // that kept it would call every landed message absent.
+        const needle = normalizedText(stripShellTags(text)).slice(-HAS_USER_TURN_TAIL_CHARS);
         if (!needle) return null;
         for (const turn of outermostElements(document.querySelectorAll(userTurnSelector))) {
           if (!turn.matches?.(userTurnSelector)) continue;
-          const shown = transcriptTurnText(turn, userTurnTextSelector);
-          if (normalizedText(shown).includes(needle)) return true;
+          const shown = normalizedText(stripShellTags(transcriptTurnText(turn, userTurnTextSelector)));
+          if (shown.includes(needle)) return true;
+        }
+        return false;
+      },
+
+      // Whether this conversation already carries its core prompt, read from the
+      // transcript rather than from the persisted URL map so it survives a
+      // reload on a path the map never recorded. A core prompt always carries a
+      // <shell_call>; a delivered result never does, so the marker separates the
+      // two. `null` means the provider declares no user turns and cannot tell.
+      hasCorePrompt() {
+        if (!userTurnSelector) return null;
+        for (const turn of outermostElements(document.querySelectorAll(userTurnSelector))) {
+          if (!turn.matches?.(userTurnSelector)) continue;
+          if (CORE_PROMPT_MARKER.test(transcriptTurnText(turn, userTurnTextSelector))) return true;
         }
         return false;
       },

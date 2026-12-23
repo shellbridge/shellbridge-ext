@@ -71,5 +71,22 @@ window.ShellBridgeAdapter = window.ShellBridgeAdapterBase.create({
     // class nor the aria-label is language- or build-stable.
     'button[type="submit"]:has(svg.icon-stop)',
     'button[type="submit"]:has(use[href*="stop" i])',
+    // The octane / codex-web-worker build (chatgpt.com/uc/<uuid>) renders one
+    // shared send/stop control: type="submit" with a localized
+    // aria-label while idle, and type="button" with a stop sprite while
+    // generating. `data-composer-primary-action` is the attribute present in
+    // both states, so the stop state is reachable through it and through no
+    // send arm — the type="submit" arms can never match a type="button".
+    'button[data-composer-primary-action]:has(use[href*="stop" i])',
   ].join(', '),
+  // The same build's submit handler ignores a synthetic click: it reads the
+  // SubmitEvent's own `submitter` and expects `target` to be the form. The
+  // primary-action control is therefore submitted through the form, which is
+  // the gesture that produces exactly that event.
+  submitViaFormSelector: 'button[data-composer-primary-action]',
+  // A result the extension pasted becomes a user turn, which is what lets an
+  // unconfirmed send be confirmed from the transcript instead of sent twice.
+  // The octane build marks the bubble with data-user-message-bubble; the
+  // classic app keeps data-message-author-role="user".
+  userTurnSelector: '[data-message-author-role="user"], [data-user-message-bubble]',
 });

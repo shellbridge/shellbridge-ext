@@ -105,6 +105,30 @@ test('chatgpt selectors target the octane shell composer and send button', () =>
   assert.ok(stopButtonSelector.includes('[data-composer-stop-icon]'));
 });
 
+// The octane / codex-web-worker build renders one shared
+// <button data-composer-primary-action>: type="submit" while idle and
+// type="button" with a stop sprite while generating. The stop state is only
+// reachable through the attribute both states carry; no send arm may match it,
+// or Stop would become clickable by construction.
+test('chatgpt stops the octane build through the primary-action control', () => {
+  const { sendButtonSelector, stopButtonSelector, submitViaFormSelector } = loadConfig('chatgpt');
+  const octaneStop = 'button[data-composer-primary-action]:has(use[href*="stop" i])';
+  assert.ok(stopButtonSelector.includes(octaneStop));
+  // Distinct from every send arm, and the submit channel is the same control.
+  const arms = sendButtonSelector.split(',').map((part) => part.trim());
+  assert.ok(!arms.includes(octaneStop));
+  for (const arm of arms) assert.ok(!arm.includes('data-composer-primary-action'), arm);
+  assert.equal(submitViaFormSelector, 'button[data-composer-primary-action]');
+});
+
+// Only ChatGPT declares the form-submit channel: every other provider's send
+// control works through the pointer + click sequence.
+test('only chatgpt submits through the composer form', () => {
+  for (const provider of ['gemini', 'claude', 'deepseek', 'copilot']) {
+    assert.equal(loadConfig(provider).submitViaFormSelector, undefined, provider);
+  }
+});
+
 // The live composer is `<textarea name="search" placeholder="Message à
 // DeepSeek">` — no #chat-input, no .ds-input-wrapper card. Every selector the
 // adapter used to declare missed it, which surfaced as "Editor not found".
@@ -215,7 +239,7 @@ test('claude confirms a landed result from the transcript', () => {
 
 // A provider that declares no user turn selector cannot tell either way.
 test('hasUserTurn stays unknown for a provider with no turn selectors', () => {
-  for (const provider of ['chatgpt', 'deepseek', 'copilot']) {
+  for (const provider of ['deepseek', 'copilot']) {
     const { adapter } = loadForDocument(provider, documentFor({}));
     assert.equal(adapter.hasUserTurn('anything'), null, provider);
   }
@@ -328,10 +352,16 @@ test('claude skips a disabled send control and reports the draft unsent', async 
 
   const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
   assert.equal(result.ok, false);
-  assert.equal(result.error, 'Composer did not submit');
-  // The draft is still there, so the caller may confirm it from the transcript.
-  assert.equal(result.retryable, true);
+  // No control was ever activated, so there is nothing for the transcript to confirm: the error says
+  // what to check and is not retryable.
+  assert.equal(result.error, 'Send control is disabled or missing');
+  assert.equal(result.retryable, undefined);
   assert.deepEqual(clicked, []);
+  // The failure carries the facts: the only candidate is a disabled submitting control.
+  assert.equal(result.facts.activated, false);
+  assert.equal(result.facts.candidates.length, 1);
+  assert.equal(result.facts.candidates[0].disabled, true);
+  assert.equal(result.facts.candidates[0].visible, true);
 });
 
 // A `<pre>` fake for the fallback-response path. `findShellCalls` scans the
@@ -843,9 +873,11 @@ function fakeDom({ editor, buttons }) {
     document: {
       querySelector: () => editor,
       querySelectorAll: (selector) => {
-        // Stop-icon lookups are live-state probes; the editor lookup must find
-        // the composer, not the buttons.
-        if (selector.includes('stop-icon')) return [];
+        // A stop lookup is a live-state probe; the editor lookup must find the
+        // composer, not the buttons. Matched on /stop/i, not on one arm's
+        // spelling, so the full stop selector — sprite arms included — is answered
+        // with "nothing is streaming" instead of being handed a send button.
+        if (/stop/i.test(selector)) return [];
         if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
         return buttons_;
       },
@@ -1302,6 +1334,45 @@ test('insertAndSend reports a composer that never submits instead of claiming su
   assert.equal(result.ok, false);
   assert.equal(result.error, 'Composer did not submit');
   assert.deepEqual(fake.clicked, ['inert']);
+  // The facts say the control was reachable and enabled, so the failure is the
+  // send itself rather than the discovery of a control.
+  assert.equal(result.facts.activated, true);
+  assert.equal(result.facts.candidates[0].disabled, false);
+  assert.equal(result.facts.candidates[0].visible, true);
+  assert.equal(result.facts.editor.tag, '');
+});
+
+// The failure describes the octane control it could not submit through, so a
+// live run explains itself: which attribute, whether the form was reachable.
+test('a failed send reports the octane control facts', async () => {
+  const editor = new TextAreaElement();
+  const clicked = [];
+  const submitted = [];
+  const control = octaneControl({
+    editor,
+    // The form accepts the submit and starts nothing, so the draft stays: the
+    // draft is the only evidence, and it says failure.
+    onClick: () => clicked.push('click'),
+    // Its requestSubmit runs but never empties the composer.
+    onSubmit: (submitter) => submitted.push(submitter),
+  });
+  control.form = { requestSubmit: (submitter) => submitted.push(submitter) };
+  const { adapter } = octaneSandbox(octaneDocument(editor, control));
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Composer did not submit');
+  // The channel was the form, never a click, and it ran once.
+  assert.deepEqual(clicked, []);
+  assert.deepEqual(submitted, [control]);
+  const [facts] = result.facts.candidates;
+  assert.equal(facts.tag, 'BUTTON');
+  assert.equal(facts.type, 'submit');
+  assert.equal(facts.aria, 'Envoyer');
+  assert.equal(facts.hasForm, true);
+  assert.equal(facts.canRequestSubmit, true);
+  assert.equal(result.facts.activated, true);
+  assert.equal(result.facts.wasStreaming, false);
 });
 
 // A send that remounts the composer (a first message moves the chat to its own
@@ -1325,7 +1396,7 @@ test('insertAndSend reads the live composer after a send remounts it', async () 
   const document = {
     querySelector: () => mounted,
     querySelectorAll: (selector) => {
-      if (selector.includes('stop-icon')) return [];
+      if (/stop/i.test(selector)) return [];
       if (selector.includes('textarea') || selector.includes('ProseMirror')) return [mounted];
       return [button];
     },
@@ -1455,6 +1526,226 @@ test('Enter submits a composer whose send control cannot be found', async () => 
   assert.equal(result.ok, true);
   // The key sequence reached the composer (the draft write dispatches an input).
   assert.deepEqual(entered.filter((type) => type !== 'input'), ['keydown', 'keypress', 'keyup']);
+});
+
+// The octane build's submit handler reads the SubmitEvent's own `submitter` and
+// requires `target` to be the form, so a synthetic click is ignored. Its
+// data-composer-primary-action control must therefore be submitted through the
+// form: `requestSubmit(button)` is the gesture that produces exactly that shape.
+const OCTANE_STOP = 'button[data-composer-primary-action]:has(use[href*="stop" i])';
+
+// An octane send control: the form's submit button, stopped by nothing. `onClick`
+// and `requestSubmit` record which channel ran, so a test can prove a control is
+// never sent through both. The idle control matches no stop arm — the real one
+// only reaches the stop state through a sprite the arms look for — and `stopping`
+// models the same element after it swapped in that sprite.
+function octaneControl({ editor, onClick, onSubmit, type = 'submit', form, stopping = false }) {
+  const control = {
+    tagName: 'BUTTON',
+    type,
+    disabled: false,
+    isConnected: true,
+    // While stopping, only the stop arm of the full selector matches — which is
+    // what the send loop, composerReady and isStreaming each ask about.
+    matches: (selector) =>
+      stopping
+        ? selector.includes(OCTANE_STOP)
+        : selector.includes('data-composer-primary-action') && !/stop/i.test(selector),
+    getAttribute: (name) => (name === 'aria-label' ? (stopping ? 'Arrêter' : 'Envoyer') : null),
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+  };
+  control.click = () => {
+    onClick?.();
+    // A click reaches the button's own React handler, which this build ignores.
+  };
+  if (form !== null) {
+    control.form = form ?? {
+      requestSubmit: (submitter) => {
+        onSubmit?.(submitter);
+        editor.value = '';
+      },
+    };
+  }
+  return control;
+}
+
+function octaneDocument(editor, control) {
+  return {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      // The stop probe and the stop arm of the declared send selector both look
+      // for the sprite; an idle page has none.
+      if (/stop/i.test(selector)) return [];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [control];
+    },
+  };
+}
+
+function octaneSandbox(document) {
+  return loadAdapterInSandbox('chatgpt', {
+    document,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+    InputEvent: class {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    KeyboardEvent: class KeyboardEvent {
+      constructor(type, init) {
+        this.type = type;
+        Object.assign(this, init);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+}
+
+test('an octane send control is submitted through the composer form', async () => {
+  const editor = new TextAreaElement();
+  const clicked = [];
+  const submitted = [];
+  const control = octaneControl({
+    editor,
+    onClick: () => clicked.push('click'),
+    onSubmit: (submitter) => submitted.push(submitter),
+  });
+  const { adapter } = octaneSandbox(octaneDocument(editor, control));
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  assert.deepEqual(clicked, []);
+  assert.deepEqual(submitted, [control]);
+});
+
+// A requestSubmit that throws synchronously dispatched nothing, so exactly one
+// click must follow — never a click after a submit that may have worked.
+test('a requestSubmit that throws falls back to exactly one click', async () => {
+  const editor = new TextAreaElement();
+  let clicks = 0;
+  const control = octaneControl({ editor, onClick: () => { clicks += 1; editor.value = ''; } });
+  control.form = {
+    requestSubmit: () => {
+      throw new Error('not a submit button');
+    },
+  };
+  const { adapter } = octaneSandbox(octaneDocument(editor, control));
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, true);
+  assert.equal(clicks, 1);
+});
+
+// A control outside the declared channel (or a form without requestSubmit) keeps
+// the pointer + click path the other builds rely on.
+test('a send control outside the form channel still takes the click path', async () => {
+  for (const shape of ['no-form', 'type-button']) {
+    const editor = new TextAreaElement();
+    const clicked = [];
+    const submitted = [];
+    const control = octaneControl({
+      editor,
+      onClick: () => {
+        clicked.push('click');
+        editor.value = '';
+      },
+      onSubmit: () => submitted.push('submit'),
+      type: shape === 'type-button' ? 'button' : 'submit',
+      form: shape === 'no-form' ? null : undefined,
+    });
+    const { adapter } = octaneSandbox(octaneDocument(editor, control));
+
+    const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+    assert.equal(result.ok, true, shape);
+    assert.deepEqual(clicked, ['click'], shape);
+    assert.deepEqual(submitted, [], shape);
+  }
+});
+
+// The stop state of that control is type="button", so the send arms can never
+// match it; the stop arm must, or a streaming page would be clicked as send.
+test('the octane control reads as stop only through its stop arm', () => {
+  const editor = new TextAreaElement();
+  // While generating the same element is type="button" with the stop sprite: it
+  // matches no send arm, and only the primary-action stop arm sees it.
+  const stopping = octaneControl({ editor, stopping: true, type: 'button' });
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (selector === OCTANE_STOP) return [stopping];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [stopping];
+    },
+  };
+  const { adapter } = octaneSandbox(document);
+  assert.equal(adapter.isStreaming(), true);
+  // A stream holds the composer, so no result may be pasted over it.
+  assert.equal(adapter.composerReady(), false);
+});
+
+// A build whose only control is disabled but whose composer can still be
+// keyed: Enter is tried, is ignored, and the error must say so rather than
+// "did not submit", which would send the caller looking for a submit handler
+// that ran.
+test('a composer that ignores Enter says so', async () => {
+  const editor = new TextAreaElement();
+  // Enter reaches the composer and changes nothing.
+  editor.dispatchEvent = () => true;
+  const disabled = {
+    tagName: 'BUTTON',
+    type: 'submit',
+    disabled: true,
+    isConnected: true,
+    matches: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+  };
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => {
+      if (/stop/i.test(selector)) return [];
+      if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
+      return [disabled];
+    },
+  };
+  const { adapter } = octaneSandbox(document);
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  // Enter is never spent while every control is disabled, and nothing else is
+  // reachable: that is a control problem, not an ignored key.
+  assert.equal(result.error, 'Send control is disabled or missing');
+  assert.equal(result.retryable, undefined);
+  assert.equal(result.facts.activated, false);
+  assert.equal(result.facts.enterTried, false);
+  assert.equal(result.facts.candidates.length, 1);
+  assert.equal(result.facts.candidates[0].disabled, true);
+});
+
+// The same, with the control simply absent: with nothing to click, Enter is the
+// composer's own gesture and gets its turn — and when it is ignored, the error
+// names the key instead of the control.
+test('Enter is tried when no control exists and reports when it was ignored', async () => {
+  const editor = new TextAreaElement();
+  editor.dispatchEvent = () => true;
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) => (selector.includes('textarea') || selector.includes('ProseMirror') ? [editor] : []),
+  };
+  const { adapter } = octaneSandbox(document);
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Composer ignored Enter');
+  assert.equal(result.retryable, undefined);
+  assert.equal(result.facts.activated, false);
+  assert.equal(result.facts.enterTried, true);
+  assert.equal(result.facts.candidates.length, 0);
 });
 
 // A composer that empties only after the 1.5 s floor is a large paste, not a
@@ -1638,7 +1929,7 @@ test('Enter is not spent while the send control is still disabled', async () => 
   const document = {
     querySelector: () => editor,
     querySelectorAll: (selector) => {
-      if (selector.includes('stop-button')) return [];
+      if (/stop/i.test(selector)) return [];
       if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
       return [send];
     },
@@ -1705,8 +1996,92 @@ test('hasUserTurn reports whether the message is already a user turn', () => {
   assert.equal(landed.adapter.hasUserTurn('the result body'), true);
 
   // A provider that declares no user turns cannot tell either way.
-  const chatgpt = loadForDocument('chatgpt', documentFor({}));
-  assert.equal(chatgpt.adapter.hasUserTurn('anything'), null);
+  for (const provider of ['deepseek', 'copilot']) {
+    assert.equal(loadForDocument(provider, documentFor({})).adapter.hasUserTurn('anything'), null, provider);
+  }
+});
+
+// A markdown renderer that turns <shell_call …> into its own element removes
+// the markup from the shown turn. Comparing raw text would read every landed
+// message as absent, which with a retry in place is a duplicate send.
+test('hasUserTurn matches a turn whose markup was consumed by the renderer', () => {
+  const prompt = 'You are an autonomous agent. <shell_call id="2" cwd=".">command here</shell_call> Then wait.';
+  // The renderer kept the bodies and dropped the tags.
+  const turn = geminiTurn('user-query', 'You are an autonomous agent. command here Then wait.', {
+    textSelector: 'user-query-content',
+  });
+  const { adapter } = loadForDocument('gemini', geminiPage({ turns: [turn] }));
+  assert.equal(adapter.hasUserTurn(prompt), true);
+
+  // A needle that is nothing but tags has no text to compare: never "absent".
+  assert.equal(adapter.hasUserTurn('<shell_goal id="1" action="clear"></shell_goal>'), null);
+});
+
+// A ChatGPT user turn as the octane build renders it: <div data-user-message-bubble>
+// wrapping the sent text. The message is passed whole, so the same helper serves
+// the raw paste and the case where a renderer consumed the tags.
+function chatgptUserTurn(text) {
+  return {
+    isConnected: true,
+    textContent: text,
+    matches: (selector) => selector.includes('data-user-message-bubble'),
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+}
+
+// ChatGPT confirms a delivery from the transcript too, which is what lets a
+// failed send be retried once instead of dropped. The octane build marks the
+// user turn with data-user-message-bubble; the classic app keeps
+// data-message-author-role="user".
+test('chatgpt declares its user turns and confirms a landed result', () => {
+  const config = loadConfig('chatgpt');
+  assert.equal(config.userTurnSelector, '[data-message-author-role="user"], [data-user-message-bubble]');
+  // Delivery re-pastes a sent result and reads its own tail back: a renderer
+  // that consumes the <shell_result> tag into an element must not make a landed
+  // result look absent, which would send it twice.
+  const sent = '<shell_result id="1" exit_code="0">/home/me</shell_result>';
+  const turn = chatgptUserTurn('/home/me');
+  const { adapter } = loadForDocument('chatgpt', {
+    querySelectorAll: (selector) => (selector.includes('data-user-message-bubble') ? [turn] : []),
+  });
+  assert.equal(adapter.hasUserTurn(sent), true);
+  assert.equal(adapter.hasUserTurn('<shell_result id="9">never sent</shell_result>'), false);
+});
+
+// Whether the conversation already carries its core prompt is what keeps Stop on
+// the panel after a reload the URL map cannot explain (the chat moved to
+// /uc/<uuid>). The marker is a <shell_call>, which every core prompt has and a
+// delivered result never does.
+test('hasCorePrompt reads the core prompt from the transcript', () => {
+  const corePrompt = chatgptUserTurn(
+    'You are an autonomous coding agent... <shell_call id="2" cwd="." timeout="120">command here</shell_call> ...',
+  );
+  const page = (turns) => ({ querySelectorAll: (selector) => (selector.includes('data-user-message-bubble') ? turns : []) });
+
+  const prompted = loadForDocument('chatgpt', page([corePrompt]));
+  assert.equal(prompted.adapter.hasCorePrompt(), true);
+
+  // Only results are user turns: the prompt was not sent in this conversation.
+  const delivered = loadForDocument('chatgpt', page([chatgptUserTurn('<shell_result id="1" exit_code="0">ok</shell_result>')]));
+  assert.equal(delivered.adapter.hasCorePrompt(), false);
+
+  const empty = loadForDocument('chatgpt', page([]));
+  assert.equal(empty.adapter.hasCorePrompt(), false);
+
+  // A provider that declares no user turns cannot tell, and must never be read as "no prompt".
+  for (const provider of ['deepseek', 'copilot']) {
+    assert.equal(loadForDocument(provider, documentFor({})).adapter.hasCorePrompt(), null, provider);
+  }
+});
+
+// The core prompt sent through a fresh route lands under its own id, so the
+// transcript and not the URL decides. Gemini declares its turns the same way.
+test('hasCorePrompt answers for a provider that declares user turns', () => {
+  const turns = [geminiTurn('user-query', '<shell_call id="1">pwd</shell_call>', { textSelector: 'user-query-content' })];
+  assert.equal(loadForDocument('gemini', geminiPage({ turns })).adapter.hasCorePrompt(), true);
 });
 
 // Gemini confirms a delivery the same way Claude does: the page declares its
