@@ -12,6 +12,7 @@
 # Output (publish/dist/, gitignored):
 #   shellbridge-chrome-<version>.zip   upload to the Chrome Web Store
 #   shellbridge-firefox-<version>.zip  upload to addons.mozilla.org
+#   shellbridge-chrome-0.2.5/          fixed load-unpacked copy of the latest Chrome build
 #   With --keep, the unpacked staging directories stay for load-unpacked/about:debugging checks.
 #
 # The source tree is never modified: each build is assembled in a staging directory from the
@@ -40,7 +41,7 @@ keep=0
 
 die() { echo "publish: $*" >&2; exit 1; }
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -111,8 +112,16 @@ for f in "${files[@]}"; do
 done
 
 mkdir -p "$out"
-rm -rf "$out/shellbridge-chrome-$version" "$out/shellbridge-firefox-$version"
-rm -f "$out/shellbridge-chrome-$version.zip" "$out/shellbridge-firefox-$version.zip"
+# Only the stores being built are cleared, so `--chrome` never drops the Firefox package of the same
+# version and `--firefox` never drops the Chrome one.
+if [ "$build_chrome" -eq 1 ]; then
+  rm -rf "$out/shellbridge-chrome-$version"
+  rm -f "$out/shellbridge-chrome-$version.zip"
+fi
+if [ "$build_firefox" -eq 1 ]; then
+  rm -rf "$out/shellbridge-firefox-$version"
+  rm -f "$out/shellbridge-firefox-$version.zip"
+fi
 
 stage() {
   local dest="$1"
@@ -230,6 +239,23 @@ zip_stage() {
   echo "  -> $archive ($(du -h "$archive" | cut -f1))"
 }
 
+# Refreshes the fixed load-unpacked directory after a Chrome build. Its name must not carry the
+# version: Chrome derives an unpacked extension's ID from its path, so renaming it would break the
+# native-messaging allowlist entry that pins that ID. Args: stagedir
+unpacked_chrome="$out/shellbridge-chrome-0.2.5"
+refresh_unpacked_chrome() {
+  local src="$1" next="$unpacked_chrome.new"
+  # A build of exactly that version is staged at the same path already.
+  [ "$src" != "$unpacked_chrome" ] || { echo "  -> $unpacked_chrome (unpacked, built in place)"; return; }
+  # Copy first, then swap, so a browser holding files in the live directory never leaves it partial.
+  rm -rf "$next"
+  cp -R "$src" "$next"
+  rm -rf "$unpacked_chrome" ||
+    die "cannot replace $unpacked_chrome (close Chrome if the extension is loaded from it); new copy left in $next"
+  mv "$next" "$unpacked_chrome"
+  echo "  -> $unpacked_chrome (unpacked, refreshed)"
+}
+
 if [ "$build_chrome" -eq 1 ]; then
   dir="$out/shellbridge-chrome-$version"
   echo "chrome  stage $dir"
@@ -237,7 +263,9 @@ if [ "$build_chrome" -eq 1 ]; then
   strip_manifest_key_for_chrome "$dir"
   check_stage "$dir" "chrome"
   zip_stage "$dir" "$out/shellbridge-chrome-$version.zip"
-  [ "$keep" -eq 1 ] || rm -rf "$dir"
+  refresh_unpacked_chrome "$dir"
+  # A build of exactly the unpacked version stages into that same directory, so it must survive.
+  if [ "$keep" -eq 0 ] && [ "$dir" != "$unpacked_chrome" ]; then rm -rf "$dir"; fi
 fi
 
 if [ "$build_firefox" -eq 1 ]; then

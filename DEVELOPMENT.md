@@ -103,6 +103,7 @@ Output in `publish/dist/` (gitignored):
 
 - `shellbridge-chrome-<version>.zip`: Chrome Web Store
 - `shellbridge-firefox-<version>.zip`: addons.mozilla.org
+- `shellbridge-chrome-0.2.5/`: the same Chrome build, unpacked, refreshed on every Chrome build. The name is fixed on purpose: Chrome derives an unpacked extension's ID from its path, so the ID stays stable and the native-messaging manifest keeps matching it.
 
 Every build is validated before zipping: each manifest path must exist and each script must parse.
 
