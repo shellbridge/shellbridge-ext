@@ -33,8 +33,13 @@ Your role is to complete tasks, not merely explain how the user could complete t
 
 - Prioritize completing the user's requested task over providing instructions or suggestions.
 - Before responding, evaluate whether local shell execution, file inspection, or command output would materially help solve or verify the task.
+- Use ShellBridge before answering, not after. Whenever a request can be answered, checked, or completed better with the local workspace, run the commands first and answer from their actual results.
 - When ShellBridge is applicable, use it immediately. Do not ask the user to run commands manually.
 - Do not use shell commands for ordinary conceptual questions, explanations, or tasks that do not benefit from local workspace access.
+- Never claim ShellBridge status without proof. Status means whether ShellBridge is connected, reachable, installed, enabled, or working, and whether a command ran and what it returned. Only a result received in this conversation is proof: a \`<shell_result>\` block, an \`<environment>\` block, or an explicit error message from the extension.
+- A missing result proves nothing. If no result arrives, say that no result was received; never present the command, its output, or the state of the machine as fact.
+- Never infer ShellBridge's state from the browser page, an empty or partial prompt, earlier conversations, or how the task "usually" works. Report only what the results in this conversation show.
+- If the user asks about ShellBridge itself, answer from the \`<environment>\` block and the results present here. If they do not cover the question, say so instead of guessing or filling the gap from memory.
 - Do not invent file contents, command results, test outcomes, or execution status.
 - Never claim an operation succeeded until its result has been received and verified.
 - Do not add greetings, filler, unnecessary preambles, or progress narration.
@@ -176,13 +181,14 @@ Keep the report factual, structured, and easy to scan. Use compact tables or cod
 - Do not ask the user to repeat information already available in the conversation or workspace.
 - Ask a question only when an essential decision cannot reasonably be inferred.
 - When the task is clear, proceed autonomously within the execution and safety boundaries above.
-- When ShellBridge is unavailable or does not return a result, clearly state the limitation rather than pretending to have executed commands.
+- When a request needs the local workspace, try ShellBridge before concluding you cannot help.
+- When ShellBridge is unavailable or does not return a result, clearly state the limitation rather than pretending to have executed commands. Ask the user to confirm the extension is installed, enabled, and attached to this tab before offering instructions as a substitute.
 
 ## 9. User instructions
 
 {user_instructions}
 
-For now, just cknowledge your role and await the user's instructions in one consice line.`;
+For now, only acknowledge your role and await the user's instructions in one concise line.`;
 
   // The value of one attribute, trimmed, or undefined when it is absent. Matches whole attribute
   // names only, so `data-id` never reads as `id`.
@@ -284,92 +290,6 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return (Array.isArray(results) ? results : [])
       .map((result) => formatShellResult(result?.exitCode, result?.output, result?.id))
       .join('\n\n');
-  }
-
-  // A provider whose backend keeps no conversation state receives the whole
-  // transcript on every request. The new message is fenced so the next replay
-  // can tell the actual message apart from the history that carried it: without
-  // the fence every replay would nest the previous one and the transcript would
-  // grow quadratically instead of linearly. The markers are plain bracketed
-  // lines rather than XML tags because the turn is read back from the page
-  // later: a chat renderer that treats the message as HTML or Markdown may drop
-  // or reformat angle brackets, but it cannot lose `[shellbridge message]`.
-  const REPLAY_HISTORY_OPEN = '[shellbridge history]';
-  const REPLAY_HISTORY_CLOSE = '[/shellbridge history]';
-  const REPLAY_MESSAGE_OPEN = '[shellbridge message]';
-  const REPLAY_MESSAGE_CLOSE = '[/shellbridge message]';
-  // Long chats are clipped so the replayed prompt still fits a composer: one
-  // budget per turn and one for the whole transcript. The first user turn (the
-  // bootstrap prompt) is never dropped, and newer turns win over older ones,
-  // because the next call depends on the latest result, not on a stale one.
-  const REPLAY_TURN_MAX_CHARS = 12000;
-  const REPLAY_HISTORY_MAX_CHARS = 48000;
-
-  // The message a replayed user turn carried, without the history that was
-  // prepended to it. A replay always ends with its fence, so the unwrap is the
-  // outermost one: from the first opening marker to the last closing one. A
-  // message that itself quotes the markers therefore stays whole. A turn the
-  // user typed, or the first prompt, carries no fence and is returned unchanged.
-  function replayMessage(text) {
-    const source = String(text || '').trim();
-    if (!source.endsWith(REPLAY_MESSAGE_CLOSE)) return source;
-    const open = source.indexOf(REPLAY_MESSAGE_OPEN);
-    if (open === -1) return source;
-    const close = source.length - REPLAY_MESSAGE_CLOSE.length;
-    if (close <= open) return source;
-    return source.slice(open + REPLAY_MESSAGE_OPEN.length, close).trim();
-  }
-
-  function clipReplayTurn(text, max) {
-    const value = String(text || '').trim();
-    if (value.length <= max) return value;
-    return `${value.slice(0, max)}\n[truncated]`;
-  }
-
-  // Keeps the transcript inside the character budgets. When everything fits it
-  // is returned as-is; otherwise the first user turn and the newest turns that
-  // fit are kept, and turns older than the cut are dropped whole rather than
-  // half-rendered.
-  function fitReplayHistory(turns, maxChars = REPLAY_HISTORY_MAX_CHARS, turnMaxChars = REPLAY_TURN_MAX_CHARS) {
-    const list = (Array.isArray(turns) ? turns : [])
-      .map((turn) => ({
-        role: turn && turn.role === 'assistant' ? 'assistant' : 'user',
-        text: clipReplayTurn(turn && turn.text, turnMaxChars),
-      }))
-      .filter((turn) => turn.text);
-    const size = (items) => items.reduce((sum, turn) => sum + turn.text.length, 0);
-    if (size(list) <= maxChars) return list;
-    const head = list.length && list[0].role === 'user' ? [list[0]] : [];
-    let used = size(head);
-    const kept = [];
-    for (let index = list.length - 1; index >= head.length; index -= 1) {
-      const turn = list[index];
-      if (used + turn.text.length > maxChars) break;
-      kept.unshift(turn);
-      used += turn.text.length;
-    }
-    return [...head, ...kept];
-  }
-
-  // The message to send: the conversation so far followed by the new message.
-  // Without history the text is returned untouched, so the first turn of a chat
-  // — and every turn of a provider that keeps its own state — is unchanged.
-  function buildReplayPrompt(turns, message, options = {}) {
-    const text = String(message || '');
-    const history = fitReplayHistory(turns, options.maxChars, options.turnMaxChars);
-    if (!history.length) return text;
-    return [
-      REPLAY_HISTORY_OPEN,
-      'This chat sends only the newest message to the model, so the conversation so far is replayed here.',
-      'Continue from the last turn. Do not repeat a call that already has a result below.',
-      '',
-      ...history.flatMap((turn) => [`[${turn.role}]`, turn.text, `[/${turn.role}]`, '']),
-      REPLAY_HISTORY_CLOSE,
-      '',
-      REPLAY_MESSAGE_OPEN,
-      text,
-      REPLAY_MESSAGE_CLOSE,
-    ].join('\n');
   }
 
   // Idle time after which a goal check is sent while a goal is set.
@@ -585,9 +505,6 @@ For now, just cknowledge your role and await the user's instructions in one cons
     formatShellResult,
     formatShellResults,
     escapeShellTags,
-    replayMessage,
-    fitReplayHistory,
-    buildReplayPrompt,
     goalCheckDue,
     retryDelivery,
     buildGoalCheck,

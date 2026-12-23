@@ -331,7 +331,7 @@ test('resolveCorePrompt returns the stored prompt, or the default when none is u
 
 test('composePrompt fills section 9 of the core prompt with the trimmed user instructions', () => {
   const composed = CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, '  Answer in French.\n');
-  assert.ok(composed.includes('## 9. User instructions\n\nAnswer in French.\n\nFor now, just'));
+  assert.ok(composed.includes('## 9. User instructions\n\nAnswer in French.\n\nFor now, '));
   assert.doesNotMatch(composed, /\{user_instructions\}/);
 });
 
@@ -358,7 +358,13 @@ test('the default core prompt keeps the shell_call protocol section', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /^# ShellBridge/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call id="2" cwd="\." timeout="120">command here<\/shell_call>/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /## 9\. User instructions\n\n\{user_instructions\}\n/);
-  assert.match(CORE.DEFAULT_CORE_PROMPT, /await the user's instructions in one consice line\.$/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /await the user's instructions in one concise line\.$/);
+});
+
+test('the default core prompt forbids claiming ShellBridge status without proof', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Never claim ShellBridge status without proof\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /A missing result proves nothing\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Use ShellBridge before answering, not after\./);
 });
 
 test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {
@@ -564,113 +570,3 @@ test('formatElapsed and truncateCommand keep the running panel short', () => {
   assert.equal(CORE.truncateCommand('abcdefghij', 5), 'abcd…');
 });
 
-// A signed-out Gemini chat forwards only the newest message to the model, so the
-// whole conversation is replayed in front of each one. The new message is
-// fenced so the next replay can recognise the history it carried.
-test('buildReplayPrompt fuses the transcript and the new message', () => {
-  const turns = [
-    { role: 'user', text: 'set the goal' },
-    { role: 'assistant', text: '<shell_call id="1" cwd=".">ls</shell_call>' },
-    { role: 'user', text: '<shell_result id="1" exit_code="0">ok</shell_result>' },
-  ];
-  const prompt = CORE.buildReplayPrompt(turns, 'next step');
-  assert.match(prompt, /\[shellbridge history\]/);
-  assert.match(prompt, /\[user\]\nset the goal\n\[\/user\]/);
-  assert.match(prompt, /\[assistant\]\n<shell_call id="1" cwd="\.">ls<\/shell_call>\n\[\/assistant\]/);
-  assert.match(prompt, /\[shellbridge message\]\nnext step\n\[\/shellbridge message\]/);
-  // The new message stays last, after everything it answers.
-  assert.ok(prompt.lastIndexOf('next step') > prompt.lastIndexOf('<shell_result'));
-});
-
-// A first turn has no history to replay, so it must reach the model untouched.
-test('buildReplayPrompt leaves a turn without history unchanged', () => {
-  assert.equal(CORE.buildReplayPrompt([], 'bootstrap'), 'bootstrap');
-  assert.equal(CORE.buildReplayPrompt(undefined, 'bootstrap'), 'bootstrap');
-  assert.equal(CORE.buildReplayPrompt([{ role: 'user', text: '   ' }], 'bootstrap'), 'bootstrap');
-});
-
-// The transcript is read back from the page on the next turn. It carries the
-// fence of the request that sent it, so unwrapping must return the message
-// itself — not the history — or each replay would nest the previous one.
-test('replayMessage unwraps the newest message from a replayed turn', () => {
-  const prompt = CORE.buildReplayPrompt(
-    [
-      { role: 'user', text: 'first' },
-      { role: 'assistant', text: 'answer' },
-    ],
-    '<shell_result id="2" exit_code="0">done</shell_result>',
-  );
-  assert.equal(
-    CORE.replayMessage(prompt),
-    '<shell_result id="2" exit_code="0">done</shell_result>',
-  );
-  // A turn the user typed, or the very first prompt, has no fence.
-  assert.equal(CORE.replayMessage('typed by hand'), 'typed by hand');
-  assert.equal(CORE.replayMessage(''), '');
-});
-
-// Replaying a replayed turn must stay linear: unwrap then replay again yields
-// exactly one history block, not one block nested inside another.
-test('a replayed transcript does not nest on the next replay', () => {
-  const turns = [
-    { role: 'user', text: 'first' },
-    { role: 'assistant', text: 'answer' },
-    {
-      role: 'user',
-      text: CORE.buildReplayPrompt(
-        [
-          { role: 'user', text: 'first' },
-          { role: 'assistant', text: 'answer' },
-        ],
-        'second',
-      ),
-    },
-  ];
-  const unwrapped = turns.map((turn) =>
-    turn.role === 'user' ? { ...turn, text: CORE.replayMessage(turn.text) } : turn,
-  );
-  const prompt = CORE.buildReplayPrompt(unwrapped, 'third');
-  assert.equal(prompt.match(/\[shellbridge history\]/g).length, 1);
-  assert.equal(prompt.match(/\[shellbridge message\]/g).length, 1);
-  assert.ok(!prompt.includes('[shellbridge history]\n[shellbridge history]'));
-});
-
-// A long chat is clipped to fit a composer: the first user turn pinned in, the
-// newest turns kept, and a single oversized turn cut with a marker.
-test('fitReplayHistory keeps the first turn and the newest turns', () => {
-  const turns = [
-    { role: 'user', text: 'a'.repeat(100) },
-    ...Array.from({ length: 10 }, (_, index) => ({ role: 'assistant', text: `${index}:`.padEnd(100, 'b') })),
-    { role: 'assistant', text: 'newest'.padEnd(100, 'z') },
-  ];
-  const kept = CORE.fitReplayHistory(turns, 320, 1000);
-  assert.equal(kept[0].text, 'a'.repeat(100));
-  // The newest turn survives; older ones past the budget are dropped whole.
-  assert.match(kept[kept.length - 1].text, /^newest/);
-  const total = kept.reduce((sum, turn) => sum + turn.text.length, 0);
-  assert.ok(total <= 320, `kept ${total} chars`);
-
-  const clipped = CORE.fitReplayHistory([{ role: 'assistant', text: 'x'.repeat(500) }], 1000, 120);
-  assert.equal(clipped[0].text.length, 120 + '\n[truncated]'.length);
-  assert.match(clipped[0].text, /\[truncated\]$/);
-});
-
-// Everything that fits must reach the model verbatim: clipping healthy chats
-// would drop the result the model is about to act on.
-test('fitReplayHistory leaves a transcript that fits untouched', () => {
-  const turns = [
-    { role: 'user', text: 'run tests' },
-    { role: 'assistant', text: '<shell_call id="1">pytest</shell_call>' },
-  ];
-  assert.deepEqual(CORE.fitReplayHistory(turns), turns);
-});
-
-// A message that itself mentions the fence markers must unwrap to itself, not
-// be truncated at the first closing marker inside it.
-test('replayMessage survives a message that quotes the fence', () => {
-  const inner = 'explain [shellbridge message] and [/shellbridge message] to me';
-  const prompt = CORE.buildReplayPrompt([{ role: 'user', text: 'earlier' }], inner);
-  assert.equal(CORE.replayMessage(prompt), inner);
-  // A closing marker without an opening one is ordinary text.
-  assert.equal(CORE.replayMessage('a [/shellbridge message] b'), 'a [/shellbridge message] b');
-});
