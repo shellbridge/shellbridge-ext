@@ -142,11 +142,30 @@
   // The in-page claim this instance owns, so it is only ever cleared by its owner.
   let currentClaim = null;
 
+  // Several calls of one batch may share one block node, so the claim is a list
+  // of signatures rather than one: claiming a call appends to it, and clearing
+  // only takes back the signatures this instance claimed.
+  function claimSignatures(node) {
+    const value = node?.dataset?.shellbridgeClaim;
+    return value ? String(value).split(' ') : [];
+  }
+
+  function claimCall(candidate) {
+    const node = candidate.node;
+    if (!node?.dataset) return;
+    const signatures = currentClaim?.node === node ? currentClaim.signatures : claimSignatures(node);
+    if (!signatures.includes(candidate.signature)) signatures.push(candidate.signature);
+    node.dataset.shellbridgeClaim = signatures.join(' ');
+    currentClaim = { node, signatures };
+  }
+
   function clearClaim() {
     if (!currentClaim) return;
-    const { node, signature } = currentClaim;
+    const { node, signatures } = currentClaim;
     currentClaim = null;
-    if (node?.dataset?.shellbridgeClaim === signature) delete node.dataset.shellbridgeClaim;
+    const remaining = claimSignatures(node).filter((signature) => !signatures.includes(signature));
+    if (remaining.length) node.dataset.shellbridgeClaim = remaining.join(' ');
+    else delete node.dataset.shellbridgeClaim;
   }
 
   // Persisted executed-set: conversationId -> { signature: { at, status } }.
@@ -290,9 +309,13 @@
     lastActivityAt = Date.now();
   }
 
-  function askForApproval(challenge) {
+  // `step`/`total` stay on the panel while the card asks, so a flagged call in a
+  // batch still shows which step it is holding.
+  function askForApproval(challenge, step = null, total = null) {
     reasonsLabel.textContent = challenge.reasons.join('\n');
-    cmdLabel.textContent = `cwd: ${challenge.resolved_cwd}\n${challenge.cmd}`;
+    cmdLabel.textContent = [step && total ? `Running ${step}/${total}` : null, `cwd: ${challenge.resolved_cwd}`, challenge.cmd]
+      .filter(Boolean)
+      .join('\n');
     approvalCard.classList.add('visible');
     setStatus('Approval Needed');
     return new Promise((resolve) => {
@@ -302,14 +325,16 @@
 
   // The running card shows the command in flight with a live elapsed time. `since` keeps the clock
   // running across an approval, so the time reflects the whole call rather than the last run.
+  // `step`/`total` place the call in its batch ("Running 2/3"); a lone call has no step.
   function renderElapsed() {
     elapsedLabel.textContent = protocol.formatElapsed(Date.now() - runningSince);
   }
 
-  function showRunning(candidate, since) {
+  function showRunning(candidate, since, step = null, total = null) {
     runningSince = since;
     runningCmdLabel.textContent = protocol.truncateCommand(candidate.cmd);
     runningMeta.textContent = [
+      step && total ? `Running ${step}/${total}` : null,
       `cwd: ${candidate.cwd}`,
       `id: ${candidate.id}`,
       candidate.timeout ? `timeout: ${candidate.timeout}s` : null,
@@ -344,11 +369,41 @@
     approvalResolve = null;
   });
 
+  // The responses whose calls a batch had to leave behind, and how the chat
+  // looked at that moment. Calls past a batch limit are deferred until a newer
+  // model response exists: without that, the leftovers would run and be
+  // answered before the model had seen the first batch's results.
+  let deferral = null;
+
+  // The key the adapter gives a response, or its index when it gives none.
+  function responseKeyOf(response, index) {
+    return adapter.responseKey?.(response) ?? index;
+  }
+
+  // Holds the calls of the given responses until a newer model response exists.
+  function deferCalls(keys, scan) {
+    const held = keys.filter((key) => key !== undefined && key !== null).map(String);
+    if (held.length) deferral = { keys: held, responseCount: scan.responseCount, newestKey: scan.newestKey };
+  }
+
   // Pending calls in the response window, in document order. "Pending" means
-  // not yet recorded in the executed set and not claimed by another instance.
+  // not yet recorded in the executed set, not claimed by another instance, and
+  // not deferred by an overflowed batch. Also reports what the scan saw — the
+  // response count and the newest key — so a batch can remember its deferral.
   function pendingCalls(conversationId) {
     const responses = adapter.getModelResponses();
     const start = Math.max(0, responses.length - RESPONSE_WINDOW);
+    const newestKey = responses.length ? responseKeyOf(responses[responses.length - 1], responses.length - 1) : null;
+    const scan = { responseCount: responses.length, newestKey };
+    // The reply the batch produced is a newer model response: the held calls are
+    // now free to run, after the model has seen the batch's results.
+    if (deferral) {
+      const grew = responses.length > deferral.responseCount;
+      const moved = deferral.newestKey !== null && newestKey !== deferral.newestKey;
+      if (grew || moved) deferral = null;
+    }
+    // A scan filters by the deferral it started with, even while clearing it.
+    const heldKeys = deferral ? deferral.keys : [];
     const bucket = executed[conversationId] || {};
     const pending = [];
     for (let index = start; index < responses.length; index += 1) {
@@ -356,22 +411,23 @@
       // A virtualized message list shifts array positions as old turns unmount,
       // so the adapter's stable message id is preferred over the index; the
       // index remains the fallback for providers whose turns carry no id.
-      const key = adapter.responseKey?.(responses[index]) ?? index;
+      const key = responseKeyOf(responses[index], index);
+      if (heldKeys.includes(String(key))) continue;
       for (let ordinal = 0; ordinal < calls.length; ordinal += 1) {
         const call = calls[ordinal];
         const signature = protocol.signatureOf(conversationId, key, ordinal, call.cmd, call.cwd);
         if (bucket[signature]) continue;
-        if (call.node?.dataset?.shellbridgeClaim === signature) continue;
+        if (claimSignatures(call.node).includes(signature)) continue;
         // A reused id is skipped silently: no command runs and no result is sent. Recording the
         // signature keeps the skipped call from being judged again on every scan.
         if (call.id !== null && bucket[idKey(call.id)]) {
           recordExecuted(conversationId, signature, 'duplicate');
           continue;
         }
-        pending.push({ ...call, signature, responseIndex: index, ordinal });
+        pending.push({ ...call, signature, responseIndex: index, responseKey: key, ordinal });
       }
     }
-    return pending;
+    return { pending, responseCount: responses.length, newestKey };
   }
 
   // Stability gate: a call is executed only once the set of pending calls has
@@ -383,7 +439,8 @@
   // absent or different from the previous scan, so the gate still holds.
   // Returns null when there is nothing pending to judge.
   function pendingSettled(conversationId) {
-    const pending = pendingCalls(conversationId);
+    const scan = pendingCalls(conversationId);
+    const { pending } = scan;
     if (!pending.length) {
       lastCallToken = null;
       return null;
@@ -391,7 +448,7 @@
     const token = pending.map((c) => `${c.signature}:${c.cmd}:${c.cwd}`).join('\u0001');
     const settled = token === lastCallToken;
     lastCallToken = token;
-    return { settled, pending };
+    return { settled, pending, responseCount: scan.responseCount, newestKey: scan.newestKey };
   }
 
   // Sends one message into the chat. A provider whose backend forwards only the
@@ -433,10 +490,14 @@
     deliveryTimer = setTimeout(deliveryRetryTick, delay);
   }
 
+  // A batch records one signature per call, each with the outcome of its own
+  // reply; the delivery status only decides what happens to those that have none.
   function settleDelivery(entry, status) {
-    // Refresh the stored entry: the delivery status replaces the placeholder,
-    // and `at` moves forward so pruning cannot drop a row this retry still owns.
-    recordExecuted(entry.conversationId, entry.signature, status);
+    // Refresh the stored entries: the delivery status replaces the placeholder,
+    // and `at` moves forward so pruning cannot drop rows this retry still owns.
+    for (const signature of entry.signatures) {
+      recordExecuted(entry.conversationId, signature, entry.statuses?.[signature] ?? status);
+    }
   }
 
   // Kept as its own function so each recheck can re-run it.
@@ -488,7 +549,7 @@
     }
     if (decision === 'done') {
       pendingDeliveries.shift();
-      settleDelivery(entry, entry.replyStatus);
+      settleDelivery(entry, 'pending_delivery');
       // The false error a retryable failure left behind is cleared here.
       setStatus('Idle');
       if (pendingDeliveries.length) scheduleDeliveryRetry(0);
@@ -522,18 +583,18 @@
     const index = pendingDeliveries.indexOf(entry);
     if (index === -1) return;
     pendingDeliveries.splice(index, 1);
-    settleDelivery(entry, sent.ok ? entry.replyStatus : 'failed');
+    settleDelivery(entry, sent.ok ? 'pending_delivery' : 'failed');
     setStatus(sent.ok ? 'Idle' : `Error: ${sent.error || 'Composer did not submit'}`);
     if (pendingDeliveries.length) scheduleDeliveryRetry(0);
   }
 
-  // Queues a retryable delivery. The signature is already recorded, so the scan
-  // never re-offers the call; this queue is the only thing allowed to deliver
-  // it again.
+  // Queues a retryable delivery. The signatures are already recorded, so the scan
+  // never re-offers the calls; this queue is the only thing allowed to deliver
+  // them again.
   function queueDelivery(entry) {
-    const signature = entry.signature;
+    const first = entry.signatures[0];
     const existing = pendingDeliveries.find(
-      (queued) => queued.conversationId === entry.conversationId && queued.signature === signature,
+      (queued) => queued.conversationId === entry.conversationId && queued.signatures[0] === first,
     );
     if (existing) return;
     pendingDeliveries.push(entry);
@@ -543,26 +604,28 @@
     scheduleDeliveryRetry(0);
   }
 
-  // Sends one result and records what became of it. An unconfirmed send is
-  // recorded as 'pending_delivery' — recorded all the same, so the scan never
-  // re-offers the call — and handed to the retry queue, which either confirms
-  // it from the transcript or sends it one more time.
-  async function deliverAndRecord(text, { conversationId, signature, replyStatus }) {
+  // Sends one result (a batch is one message) and records what became of it —
+  // once per call it answers. An unconfirmed send is recorded as
+  // 'pending_delivery' — recorded all the same, so the scan never re-offers the
+  // calls — and handed to the retry queue, which either confirms the whole
+  // message from the transcript or sends it one more time.
+  // `outcomes` maps each signature to the status of its own reply.
+  async function deliverAndRecord(text, { conversationId, signatures, outcomes }) {
     const sent = await deliverResult(text);
     if (sent.ok) {
-      recordExecuted(conversationId, signature, replyStatus);
+      settleDelivery({ conversationId, signatures, statuses: outcomes }, 'pending_delivery');
     } else if (sent.retryable) {
-      recordExecuted(conversationId, signature, 'pending_delivery');
+      for (const signature of signatures) recordExecuted(conversationId, signature, 'pending_delivery');
       queueDelivery({
         conversationId,
-        signature,
+        signatures,
+        statuses: outcomes,
         prompt: sent.prompt,
-        replyStatus,
         attempts: 0,
         confirmed: false,
       });
     } else {
-      recordExecuted(conversationId, signature, 'failed');
+      for (const signature of signatures) recordExecuted(conversationId, signature, 'failed');
     }
   }
 
@@ -584,9 +647,11 @@
     };
   }
 
-  // Runs one <shell_call> through the daemon, including the approval round trip. Returns null when this
+  // Runs one <shell_call> through the daemon, including the approval round trip. `step`/`total`
+  // place the call in its batch on the running card; a lone call passes neither. Hiding the card
+  // belongs to the batch loop, so the panel cannot blink between calls. Returns null when this
   // instance was released mid-call, so nothing is delivered for it.
-  async function runExec(candidate, conversationId) {
+  async function runExec(candidate, conversationId, step = null, total = null) {
     const since = Date.now();
     const baseRequest = {
       id: candidate.id,
@@ -598,13 +663,13 @@
     };
 
     setStatus('Running');
-    showRunning(candidate, since);
+    showRunning(candidate, since, step, total);
     let execution = await sendMessage({ type: 'EXEC_SHELL', ...baseRequest });
     if (dead) return null;
 
     if (execution?.ok && execution.result?.status === 'needs_approval') {
       hideRunning();
-      const decision = await askForApproval(execution.result);
+      const decision = await askForApproval(execution.result, step, total);
       if (dead) return null;
       if (decision === 'deny') {
         execution = {
@@ -613,7 +678,7 @@
         };
       } else {
         const challenge = execution.result;
-        showRunning(candidate, since);
+        showRunning(candidate, since, step, total);
         execution = await sendMessage({
           type: 'EXEC_SHELL',
           ...baseRequest,
@@ -625,7 +690,6 @@
         if (dead) return null;
       }
     }
-    hideRunning();
 
     if (execution?.status === 'license_required') {
       daemonConnected = true;
@@ -652,14 +716,14 @@
   }
 
   // The reply for one call: a call without a usable id is refused with one error and never runs.
-  function replyFor(candidate, conversationId) {
+  function replyFor(candidate, conversationId, step = null, total = null) {
     if (candidate.id === null) {
       setStatus('Error');
       return Promise.resolve({ exitCode: 1, output: protocol.MISSING_ID_MESSAGE, status: 'invalid' });
     }
     return candidate.kind === 'goal'
       ? applyGoal(candidate, conversationId)
-      : runExec(candidate, conversationId);
+      : runExec(candidate, conversationId, step, total);
   }
 
   async function processPending() {
@@ -689,41 +753,74 @@
       return;
     }
 
-    const candidate = outcome.pending[0];
-    if (!candidate) return;
+    // One batch: the calls of this response, in arrival order, up to the call
+    // limit. Everything past it stays pending and is deferred until the model
+    // has replied to this batch.
+    const snapshot = outcome.pending.slice(0, protocol.BATCH_MAX_CALLS);
+    if (!snapshot.length) return;
+    // Calls past the call limit are already waiting behind the snapshot.
+    const capped = outcome.pending.length > snapshot.length;
 
     inFlight = true;
     touchActivity();
-    // Synchronous in-page claim, set before the first await, so a second
+    // Synchronous in-page claims, set before the first await, so a second
     // MutationObserver tick cannot start the same command twice.
-    if (candidate.node?.dataset) {
-      candidate.node.dataset.shellbridgeClaim = candidate.signature;
-      currentClaim = { node: candidate.node, signature: candidate.signature };
-    }
+    for (const candidate of snapshot) claimCall(candidate);
 
     try {
-      const reply = await replyFor(candidate, conversationId);
-      if (dead || !reply) return;
-      // The id is recorded before delivery: if the send fails, the same id must still not run again.
-      if (candidate.id !== null) recordExecuted(conversationId, idKey(candidate.id), reply.status);
-      await deliverAndRecord(protocol.formatShellResult(reply.exitCode, reply.output, candidate.id), {
-        conversationId,
-        signature: candidate.signature,
-        replyStatus: reply.status,
-      });
-      touchActivity();
-    } catch (error) {
-      daemonConnected = false;
-      updateIndicator();
-      setStatus('Error');
-      const output = error instanceof Error ? error.message : String(error);
-      // If the context died, deliverResult cannot work and the call must stay
-      // unrecorded so it is retried after the page or extension reloads.
-      if (!dead && contextAlive()) {
-        await deliverAndRecord(protocol.formatShellResult(1, output, candidate.id), {
+      const results = [];
+      const outcomes = {};
+      let chars = 0;
+      let exhausted = false;
+      for (let index = 0; index < snapshot.length; index += 1) {
+        const candidate = snapshot[index];
+        // The output limit ends the batch where it is reached: this call and the
+        // rest keep their unexecuted state and run after the next reply.
+        if (chars >= protocol.BATCH_MAX_RESULT_CHARS) {
+          exhausted = true;
+          break;
+        }
+        let reply;
+        try {
+          reply = await replyFor(candidate, conversationId, index + 1, snapshot.length);
+          if (dead) return;
+          if (!reply) {
+            // The instance was released mid-call: nothing is delivered and the
+            // call stays unrecorded, exactly as one call was handled before.
+            exhausted = true;
+            break;
+          }
+        } catch (error) {
+          daemonConnected = false;
+          updateIndicator();
+          setStatus('Error');
+          const output = error instanceof Error ? error.message : String(error);
+          // If the context died, deliverResult cannot work and the call must stay
+          // unrecorded so it is retried after the page or extension reloads.
+          if (dead || !contextAlive()) return;
+          // A failed call does not cancel its batch: the rest still runs and the
+          // model gets this error as the call's own result.
+          reply = { exitCode: 1, output, status: 'error' };
+        }
+        // The id is recorded before delivery: if the send fails, the same id must still not run again.
+        if (candidate.id !== null) recordExecuted(conversationId, idKey(candidate.id), reply.status);
+        outcomes[candidate.signature] = reply.status;
+        results.push({ exitCode: reply.exitCode, output: reply.output, id: candidate.id });
+        chars += String(reply.output || '').length;
+        touchActivity();
+      }
+
+      // A call that never ran leaves its id unrecorded, so it can run after the
+      // next reply. The responses still holding calls are held until a newer
+      // one exists, so the leftovers cannot run before the model sees this batch.
+      if (exhausted || capped) {
+        deferCalls(outcome.pending.slice(results.length).map((candidate) => candidate.responseKey), outcome);
+      }
+      if (results.length) {
+        await deliverAndRecord(protocol.formatShellResults(results), {
           conversationId,
-          signature: candidate.signature,
-          replyStatus: 'error',
+          signatures: snapshot.slice(0, results.length).map((candidate) => candidate.signature),
+          outcomes,
         });
       }
     } finally {
@@ -817,6 +914,9 @@
     if (state.enabled) {
       lastCallToken = null;
       checkDaemonHealth();
+    } else {
+      // A held batch is a session detail; switching off must not leave it stuck.
+      deferral = null;
     }
     scheduleScan();
   }

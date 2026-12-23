@@ -26,7 +26,7 @@ Tests cover the protocol parser, signatures, and provider adapter configs.
 
 Adapters live in `extension/adapters/`:
 
-- `protocol.js` parses `<shell_call>` and `<shell_goal>` blocks, formats `<shell_result>` and holds the pure goal-check and panel helpers
+- `protocol.js` parses `<shell_call>` and `<shell_goal>` blocks (`parseShellCall`, `callsInText`, `blockCalls`), formats `<shell_result>` and the batched `<shell_result>` list (`formatShellResult`, `formatShellResults`), and holds the batch limits, the core prompt and the pure goal-check and panel helpers
 - `base.js` holds the shared implementation
 - one file per provider only declares its selectors
 
@@ -40,6 +40,23 @@ Adapters live in `extension/adapters/`:
 
 > [!IMPORTANT]
 > Copilot renders one code block as two sibling elements: a hidden plaintext copy and the visible block. Hidden duplicates are dropped. Two *visible* identical commands still count as two calls.
+
+### Batching
+
+The core prompt asks the model to batch its calls: several `<shell_call>` blocks in one response, or
+several complete calls in one block. `protocol.blockCalls` reads all calls of a code block, so
+`findShellCalls` yields one candidate per call — and **several candidates can share one block node**.
+Anything keyed by node must therefore handle more than one call per node:
+
+- `content.js` keeps a node's in-page claim as a space-joined list of signatures, not one signature.
+- The running panel shows `Running <step>/<total>` for a batch (`showRunning`, `runExec`).
+- The batch loop in `processPending` runs at most `BATCH_MAX_CALLS` calls in order, stops at
+  `BATCH_MAX_RESULT_CHARS` of output, and delivers every result in one message through
+  `formatShellResults`. A call that throws becomes its own error result; the batch continues.
+- Calls past either limit are deferred per response key until a newer model response exists, so a
+  leftover never runs before the model has seen the first batch.
+- Delivery records one signature per call. A retry re-sends the whole batched message, and
+  `hasUserTurn` matches its tail, so confirmation works unchanged.
 
 ### History replay
 

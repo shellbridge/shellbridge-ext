@@ -1961,6 +1961,59 @@ test('a goal quoting the placeholder body is not a call', () => {
   assert.equal(calls.length, 0);
 });
 
+// --- batched calls ------------------------------------------------------------
+
+// A block with several calls is one code block, so every call of it is a
+// candidate that shares that block node. Document order and ordinals must stay
+// stable: content.js hashes the ordinal into each call's signature.
+const BATCH_TEXT = [
+  '<shell_call id="1" cwd=".">git status</shell_call>',
+  '<shell_call id="2" cwd=".">git log --oneline -5</shell_call>',
+].join('\n');
+
+test('two calls in one block yield two candidates sharing that node', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const block = callNode(BATCH_TEXT);
+  const calls = adapter.findShellCalls(copilotResponse(block));
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].node, block);
+  assert.equal(calls[1].node, block);
+  assert.deepEqual(
+    { cmds: [calls[0].cmd, calls[1].cmd], ids: [calls[0].id, calls[1].id] },
+    { cmds: ['git status', 'git log --oneline -5'], ids: ['1', '2'] },
+  );
+});
+
+test('batched calls keep document order across blocks', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const first = callNode('<shell_call id="1">pwd</shell_call>');
+  const second = callNode('<shell_call id="2">ls</shell_call>\n<shell_call id="3">uname -a</shell_call>');
+  const calls = adapter.findShellCalls(copilotResponse(first, second));
+
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.map((c) => c.cmd))), ['pwd', 'ls', 'uname -a']);
+  // The ordinals content.js hashes are the positions in this same array.
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.map((c) => c.id))), ['1', '2', '3']);
+});
+
+test('a code block with a call quoted in prose runs nothing', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const prose = callNode('Run <shell_call id="1">pwd</shell_call> to see where you are.');
+  assert.equal(adapter.findShellCalls(copilotResponse(prose)).length, 0);
+});
+
+test('a batch quoted twice by a hidden copy and its visible block is four calls, not two', () => {
+  const { adapter } = loadForDocument('copilot', documentFor({}));
+  const hidden = callNode(BATCH_TEXT, { visible: false });
+  const visible = callNode(BATCH_TEXT);
+  const calls = adapter.findShellCalls(copilotResponse(hidden, visible));
+
+  // The hidden render is dropped; the visible one still carries both calls.
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].node, visible);
+  assert.equal(calls[1].node, visible);
+});
+
 // The signed-out Gemini chat forwards only the newest message to the model, so
 // the adapter replays the conversation. Turns are <user-query> and
 // <model-response>; the user turn's text sits in <user-query-content>, the

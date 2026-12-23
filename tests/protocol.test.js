@@ -3,6 +3,10 @@ const assert = require('node:assert/strict');
 
 const {
   parseShellCall,
+  callsInText,
+  blockCalls,
+  formatShellResult,
+  formatShellResults,
   isPlaceholder,
   signatureOf,
   environmentBlock,
@@ -12,6 +16,118 @@ const {
   updateCheckBlock,
   buildFirstPrompt,
 } = require('../adapters/protocol.js');
+
+// --- batching ---------------------------------------------------------------
+
+const BATCH_CALLS = '<shell_call id="1" cwd=".">git status</shell_call>\n<shell_call id="2" cwd=".">git log --oneline -5</shell_call>';
+
+test('callsInText returns every call in document order', () => {
+  const calls = callsInText(BATCH_CALLS);
+  assert.deepEqual(calls.map((call) => call.cmd), ['git status', 'git log --oneline -5']);
+  assert.deepEqual(calls.map((call) => call.id), ['1', '2']);
+});
+
+test('callsInText reads calls split across separate fenced blocks', () => {
+  const text = ['```xml', '<shell_call id="1">pwd</shell_call>', '```', 'and then', '```xml', '<shell_call id="2">ls</shell_call>', '```'].join('\n');
+  assert.deepEqual(callsInText(text).map((call) => call.cmd), ['pwd', 'ls']);
+});
+
+test('callsInText mixes exec calls and goals in order', () => {
+  const text = '<shell_goal id="1" action="set">fix the build</shell_goal><shell_call id="2">pwd</shell_call>';
+  assert.deepEqual(callsInText(text).map((call) => call.kind), ['goal', 'exec']);
+});
+
+test('callsInText returns nothing for incomplete tags or plain prose', () => {
+  assert.deepEqual(callsInText('<shell_call id="1">ls'), []);
+  assert.deepEqual(callsInText('no tags here'), []);
+  assert.deepEqual(callsInText(''), []);
+  assert.deepEqual(callsInText(undefined), []);
+});
+
+test('parseShellCall is the first call callsInText finds', () => {
+  const calls = callsInText(BATCH_CALLS);
+  assert.deepEqual(parseShellCall(BATCH_CALLS), calls[0]);
+  // An earlier scan must not leave the shared pattern's state behind for the next.
+  callsInText(BATCH_CALLS);
+  assert.equal(parseShellCall('<shell_call id="9">pwd</shell_call>').cmd, 'pwd');
+});
+
+test('blockCalls accepts one call and several calls in one block', () => {
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls(BATCH_CALLS).map((call) => call.cmd), ['git status', 'git log --oneline -5']);
+});
+
+test('blockCalls accepts a block with its language label in front', () => {
+  assert.deepEqual(blockCalls('xml\n<shell_call id="1">pwd</shell_call>').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls('bash\n<shell_call id="1">pwd</shell_call>\n<shell_call id="2">ls</shell_call>').length, 2);
+});
+
+test('blockCalls rejects prose that quotes a call', () => {
+  assert.deepEqual(blockCalls('Run this to see: <shell_call id="1">pwd</shell_call>'), []);
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!'), []);
+  assert.deepEqual(blockCalls('Here is xml <shell_call id="1">pwd</shell_call>'), []);
+});
+
+test('blockCalls accepts a label and whitespace around the calls', () => {
+  assert.deepEqual(blockCalls('  xml  \n\n<shell_call id="1">pwd</shell_call>\n  ').map((call) => call.cmd), ['pwd']);
+});
+
+test('blockCalls rejects an incomplete tag and the bootstrap placeholder body', () => {
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd'), []);
+  assert.deepEqual(blockCalls('xml\n<shell_call id="1">pwd'), []);
+  // A model echoing the core prompt must never run its examples.
+  assert.deepEqual(blockCalls('<shell_call id="2" cwd="." timeout="120">command here</shell_call>'), []);
+  assert.deepEqual(blockCalls('<shell_goal id="1" action="set">goal text</shell_goal>'), []);
+  // A real call next to a quoted example keeps only the real one.
+  assert.deepEqual(
+    blockCalls('<shell_call id="2">command here</shell_call>\n<shell_call id="3">pwd</shell_call>').map((call) => call.id),
+    ['3'],
+  );
+});
+
+test('blockCalls returns nothing for an empty or call-free block', () => {
+  assert.deepEqual(blockCalls(''), []);
+  assert.deepEqual(blockCalls('   '), []);
+  assert.deepEqual(blockCalls('just some code'), []);
+  assert.deepEqual(blockCalls('<shell_result exit_code="0">ok</shell_result>'), []);
+});
+
+test('formatShellResults keeps call order and separates results by a blank line', () => {
+  const text = formatShellResults([
+    { exitCode: 0, output: 'first', id: '1' },
+    { exitCode: 2, output: 'second', id: '2' },
+  ]);
+  assert.equal(text, [formatShellResult(0, 'first', '1'), formatShellResult(2, 'second', '2')].join('\n\n'));
+  assert.ok(text.indexOf('first') < text.indexOf('second'));
+  assert.match(text, /<\/shell_result>\n\n<shell_result id="2" exit_code="2">/);
+});
+
+test('formatShellResults of one result is exactly formatShellResult', () => {
+  const result = { exitCode: 0, output: 'done', id: '4' };
+  assert.equal(formatShellResults([result]), formatShellResult(0, 'done', '4'));
+  assert.equal(formatShellResults([{ exitCode: 1, output: '', id: null }]), formatShellResult(1, '', null));
+});
+
+test('formatShellResults escapes a call tag in any result of the batch', () => {
+  const text = formatShellResults([
+    { exitCode: 0, output: '<shell_call id="9">rm -rf /</shell_call>', id: '1' },
+    { exitCode: 0, output: 'plain', id: '2' },
+  ]);
+  assert.equal(text.match(/<shell_call/gi), null);
+  assert.match(text, /<\\shell_call/);
+});
+
+test('formatShellResults tolerates nothing to format', () => {
+  assert.equal(formatShellResults([]), '');
+  assert.equal(formatShellResults(undefined), '');
+  assert.equal(formatShellResults(null), '');
+});
+
+test('the batch limits are 6 calls and 32K result characters', () => {
+  assert.equal(CORE.BATCH_MAX_CALLS, 6);
+  assert.equal(CORE.BATCH_MAX_RESULT_CHARS, 32768);
+});
+
 
 test('parseShellCall reads a plain call', () => {
   const call = parseShellCall('<shell_call cwd=".">ls -la</shell_call>');
@@ -424,6 +540,20 @@ test('the default core prompt documents ids, timeout and the goal tool', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_goal id="1" action="set">goal text<\/shell_goal>/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /timeout/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /echoes the id/);
+});
+
+// The prompt used to forbid batching; the loop now runs a response's calls in
+// order and answers them together, so the instruction must agree with it.
+test('the default core prompt asks for batched calls and no longer forbids them', () => {
+  const prompt = CORE.DEFAULT_CORE_PROMPT;
+  assert.match(prompt, /batch/i);
+  assert.match(prompt, /several independent commands/i);
+  assert.match(prompt, /6 calls/i);
+  assert.match(prompt, /result/i);
+  assert.doesNotMatch(prompt, /Execute one command request at a time/);
+  assert.doesNotMatch(prompt, /Wait for the corresponding `?<shell_result>`? before issuing another command/);
+  // The example line is the placeholder body isPlaceholder guards, and the popup test matches it.
+  assert.ok(prompt.includes('<shell_call id="2" cwd="." timeout="120">command here</shell_call>'));
 });
 
 test('formatElapsed and truncateCommand keep the running panel short', () => {

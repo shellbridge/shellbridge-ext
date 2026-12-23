@@ -583,26 +583,10 @@
     return false;
   }
 
-  // A node qualifies only when its whole trimmed text is exactly one call, so a
-  // response that merely quotes a call inside prose is never executed. A code
-  // block may also carry its language label ("XML", "bash") as a leading line.
-  function standaloneCall(text) {
-    const trimmed = String(text || '').trim();
-    if (!trimmed) return null;
-    const call = protocol.parseShellCall(trimmed);
-    if (!call) return null;
-    if (trimmed === call.raw.trim()) return call;
-
-    const raw = call.raw.trim();
-    if (!trimmed.endsWith(raw)) return null;
-    const prefix = trimmed.slice(0, trimmed.length - raw.length).trim();
-    return /^[a-z0-9+#._-]{1,20}$/i.test(prefix) ? call : null;
-  }
-
-  // Elements under `root` whose text is one call, in document order. Rendering
+  // Elements under `root` whose text carries a call, in document order. Rendering
   // engines disagree on how fenced blocks are structured and may split a call
   // across highlighted spans, so the fallback cannot rely on a fixed node shape:
-  // any element whose whole text is one call qualifies, and `findShellCalls`
+  // any element whose text carries complete calls qualifies, and `findShellCalls`
   // keeps only the outermost of overlapping matches.
   function callElements(root) {
     const nodes = [];
@@ -745,19 +729,23 @@
         return nested ? String(nested) : null;
       },
 
-      // All executable candidates in one response, in document order. The same
-      // call is reported once: a node already covered by an accepted node (or
-      // covering one) is skipped, and one rendered block that a build splits
-      // into sibling copies collapses to a single candidate. "Done" bookkeeping
-      // belongs to content.js.
+      // All executable candidates in one response, in document order. One node
+      // may contribute several calls: a response that batches its calls in one
+      // block yields one candidate per call, all sharing that node. The same
+      // call is still reported once — a node already covered by an accepted
+      // node (or covering one) is skipped as a whole, and one rendered block
+      // that a build splits into sibling copies collapses to a single candidate.
+      // "Done" bookkeeping belongs to content.js.
       findShellCalls(responseEl) {
         if (!responseEl) return [];
         const candidates = [];
 
         const add = (node, call) => {
           if (protocol.isPlaceholder(call)) return;
+          // A node overlaps itself, so the check is between different nodes only:
+          // every call of a multi-call block keeps that same node.
           const overlaps = candidates.some(
-            (existing) => existing.node.contains(node) || node.contains(existing.node),
+            (existing) => existing.node !== node && (existing.node.contains(node) || node.contains(existing.node)),
           );
           if (overlaps) return;
           candidates.push({
@@ -773,13 +761,11 @@
         };
 
         for (const node of responseEl.querySelectorAll(codeSelector)) {
-          const call = standaloneCall(node.textContent);
-          if (call) add(node, call);
+          for (const call of protocol.blockCalls(node.textContent)) add(node, call);
         }
 
         for (const node of callElements(responseEl)) {
-          const call = standaloneCall(node.textContent);
-          if (call) add(node, call);
+          for (const call of protocol.blockCalls(node.textContent)) add(node, call);
         }
 
         return dedupeCalls(candidates);

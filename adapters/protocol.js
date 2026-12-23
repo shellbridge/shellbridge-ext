@@ -12,6 +12,12 @@
   const CALL_PATTERN = /<(shell_call|shell_goal)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
   const GOAL_ACTIONS = ['set', 'clear'];
+  // The short language label a fenced block may carry in front of its call ("xml", "bash").
+  const LANGUAGE_LABEL_PATTERN = /^[a-z0-9+#._-]{1,20}$/i;
+  // A batch: several calls in one model response, run in order, answered together.
+  // Past either limit the remaining calls stay pending and run after the next reply.
+  const BATCH_MAX_CALLS = 6;
+  const BATCH_MAX_RESULT_CHARS = 32768;
   // The bootstrap prompt quotes these bodies; a model echoing the prompt must never run them.
   const PLACEHOLDER_BODIES = ['command here', 'goal text'];
   const MISSING_ID_MESSAGE =
@@ -49,31 +55,34 @@ Commands are refused until a goal is set. Clear the goal when the task is comple
 <shell_goal id="9" action="clear"></shell_goal>
 \`\`\`
 
-Whenever you need to execute a command or inspect the local workspace, emit exactly one fenced XML code block using this structure:
+Whenever you need to execute a command or inspect the local workspace, emit a fenced XML code block using this structure:
 
 \`\`\`xml
 <shell_call id="2" cwd="." timeout="120">command here</shell_call>
 \`\`\`
 
-The extension will intercept this block, execute the command locally, and return the result in this format:
+The extension will intercept the block, execute the command locally, and return the result in this format:
 
 <shell_result id="2" exit_code="0">command output</shell_result>
 
+Batch your tool calls. When a task needs several independent commands, request them together in the same response instead of one per turn: the preferred shape is one fenced XML block per call, in the order they should run. A single fenced block holding several complete calls, one after another, is also accepted. All results of a batch arrive together in one message, one \`<shell_result>\` per call, in the order the calls were made.
+
 Follow these rules:
 
-1. Emit only the fenced XML block when requesting command execution. Do not include explanations, commentary, or additional text in the same response.
-2. Execute one command request at a time.
-3. Wait for the corresponding \`<shell_result>\` before issuing another command.
-4. Inspect the returned output and exit code before deciding what to do next.
-5. Use the \`cwd\` attribute to specify the appropriate working directory. Use \`.\` when the current working directory reported in the \`<environment>\` block is appropriate.
-6. Keep command output manageable. Inspect large files using targeted searches, line ranges, or smaller commands.
-7. Do not assume a command executed successfully simply because you emitted a request.
-8. If no result arrives, do not fabricate one or assume execution succeeded.
-9. Every \`<shell_call>\` and \`<shell_goal>\` needs an \`id\` made of letters, digits, \`_\` or \`-\`. Give each one a new id, counting up (1, 2, 3, …). Never reuse an id: a reused id is ignored silently and gets no result.
-10. Every \`<shell_result>\` echoes the id of the call it answers. Match results to calls by id.
-11. \`timeout\` is optional and gives the limit in seconds. The default is 25 seconds. Set a larger value for long-running commands. An invalid value is ignored.
-12. When the goal is still set and ShellBridge has been idle for a while, you will receive a goal check. Either continue the task or clear the goal with a \`<shell_goal>\` clear call.
-13. Goals are kept in memory. If a command is refused with "No goal set", set the goal again before retrying.
+1. Emit only the fenced XML blocks when requesting command execution. Do not include explanations, commentary, or additional text in the same response.
+2. When you need more than one command, put all of them in the same response: independent calls are batched, not sent one at a time.
+3. A batch is limited to 6 calls and about 32K characters of output. Past those limits the remaining calls stay pending and run after your next reply.
+4. Batching is not parallel execution: calls run one at a time in the order given, and their results come back in that order. A call that needs your approval holds the rest of the batch until you decide, then the batch continues.
+5. Inspect every returned output and exit code before deciding what to do next.
+6. Use the \`cwd\` attribute to specify the appropriate working directory. Use \`.\` when the current working directory reported in the \`<environment>\` block is appropriate.
+7. Keep command output manageable. Inspect large files using targeted searches, line ranges, or smaller commands.
+8. Do not assume a command executed successfully simply because you emitted a request.
+9. If no result arrives, do not fabricate one or assume execution succeeded.
+10. Every \`<shell_call>\` and \`<shell_goal>\` needs an \`id\` made of letters, digits, \`_\` or \`-\`. Give each one a new id, counting up (1, 2, 3, …). Never reuse an id: a reused id is ignored silently and gets no result.
+11. Every \`<shell_result>\` echoes the id of the call it answers. Match results to calls by id.
+12. \`timeout\` is optional and gives the limit in seconds. The default is 25 seconds. Set a larger value for long-running commands. An invalid value is ignored.
+13. When the goal is still set and ShellBridge has been idle for a while, you will receive a goal check. Either continue the task or clear the goal with a \`<shell_goal>\` clear call.
+14. Goals are kept in memory. If a command is refused with "No goal set", set the goal again before retrying.
 
 ## 3. Autonomous Task Execution
 
@@ -183,15 +192,10 @@ For now, just cknowledge your role and await the user's instructions in one cons
     return (match[1] ?? match[2] ?? match[3] ?? '').trim();
   }
 
-  // Returns the first complete <shell_call> or <shell_goal> in `text`, or null. Tolerates attribute
-  // order/case/quoting, extra attributes and multi-line bodies. `id` is null when missing or invalid;
-  // `timeout` is a positive number of seconds or null; `action` is set for goals only.
-  function parseShellCall(text) {
-    if (typeof text !== 'string') return null;
-    CALL_PATTERN.lastIndex = 0;
-    const match = CALL_PATTERN.exec(text);
-    if (!match) return null;
-
+  // One CALL_PATTERN match as a call object. Tolerates attribute order/case/quoting, extra
+  // attributes and multi-line bodies. `id` is null when missing or invalid; `timeout` is a
+  // positive number of seconds or null; `action` is set for goals only.
+  function decodeMatch(match) {
     const attrs = match[2] || '';
     const kind = match[1].toLowerCase() === 'shell_goal' ? 'goal' : 'exec';
     const rawId = readAttr(attrs, 'id');
@@ -210,6 +214,37 @@ For now, just cknowledge your role and await the user's instructions in one cons
       action: kind === 'goal' && GOAL_ACTIONS.includes(rawAction) ? rawAction : null,
       raw: match[0],
     };
+  }
+
+  // Every complete <shell_call> or <shell_goal> in `text`, in document order. A model that
+  // batches several calls in one response emits one block per call, or one block holding
+  // several calls; this reads them all, wherever they are.
+  function callsInText(text) {
+    if (typeof text !== 'string') return [];
+    CALL_PATTERN.lastIndex = 0;
+    const calls = [];
+    let match;
+    while ((match = CALL_PATTERN.exec(text)) !== null) calls.push(decodeMatch(match));
+    CALL_PATTERN.lastIndex = 0;
+    return calls;
+  }
+
+  // The calls of one code block, or [] when the block is not a call carrier. A block qualifies
+  // when, with its complete call tags removed, only whitespace and at most the short language
+  // label of a fenced block remain — so a response quoting a call in prose runs nothing. The
+  // prompt's own example bodies are never calls, so a block echoing the prompt runs nothing either.
+  function blockCalls(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed || !/<shell_(?:call|goal)\b/i.test(trimmed)) return [];
+    const calls = callsInText(trimmed).filter((call) => !isPlaceholder(call));
+    if (!calls.length) return [];
+    const remainder = trimmed.split(CALL_PATTERN).filter((_, index) => index % 4 === 0).join('').trim();
+    return !remainder || LANGUAGE_LABEL_PATTERN.test(remainder) ? calls : [];
+  }
+
+  // Returns the first complete <shell_call> or <shell_goal> in `text`, or null.
+  function parseShellCall(text) {
+    return callsInText(text)[0] ?? null;
   }
 
   // The core prompt itself contains example calls. A model quoting the prompt must never run them.
@@ -240,6 +275,15 @@ For now, just cknowledge your role and await the user's instructions in one cons
     if (!safeOutput) return `${open}></shell_result>`;
     const fence = buildCodeFence(safeOutput);
     return `${open}>\n${fence}text\n${safeOutput}\n${fence}\n</shell_result>`;
+  }
+
+  // A batch's results in one message: `results` is [{ exitCode, output, id }] in call order,
+  // separated by a blank line. One result is exactly what formatShellResult returns, so a
+  // single call still pastes the same text as before batching existed.
+  function formatShellResults(results) {
+    return (Array.isArray(results) ? results : [])
+      .map((result) => formatShellResult(result?.exitCode, result?.output, result?.id))
+      .join('\n\n');
   }
 
   // A provider whose backend keeps no conversation state receives the whole
@@ -532,9 +576,14 @@ For now, just cknowledge your role and await the user's instructions in one cons
     WHITELIST_MAX_AGE_MS,
     GOAL_IDLE_MS,
     MISSING_ID_MESSAGE,
+    BATCH_MAX_CALLS,
+    BATCH_MAX_RESULT_CHARS,
     parseShellCall,
+    callsInText,
+    blockCalls,
     isPlaceholder,
     formatShellResult,
+    formatShellResults,
     escapeShellTags,
     replayMessage,
     fitReplayHistory,

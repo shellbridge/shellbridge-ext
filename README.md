@@ -35,6 +35,9 @@ flowchart LR
 - **On demand.** The browser starts the daemon when needed and stops it when the extension disconnects.
 - **Your user only.** The daemon never runs as root or SYSTEM.
 - **No HTTP.** The extension has no loopback host permission and makes no HTTP requests.
+- **Batched calls.** One reply may request several commands. They run in order and their results
+  return together in one message, so a multi-step inspection costs one model round-trip instead of
+  one per command.
 
 ---
 
@@ -170,6 +173,7 @@ Every write and send is checked, not assumed.
 | --- | --- |
 | Send | The click is a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a long replayed transcript gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. |
 | Paste | The result must appear **exactly once** in the composer (whitespace ignored). A doubled write is cleared and rewritten through another channel, or reported as an error. A doubled `<shell_result>` is never sent. |
+| Batching | A response may carry several calls: one fenced block each, or several calls in one block. They run one at a time in the order given and all their results are pasted back together in **one** message, matched by `id`. A batch is capped at **6 calls / 32K** result characters; the rest stay pending and run after the model replies. A flagged call keeps its own approval card and the batch continues once it is decided. |
 | Execution | A `shell_call` runs only after the set of pending calls is unchanged across **two scans**. |
 | Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. |
 | Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set and the chat has been idle for 20 s, a goal check asks the model to finish or clear it. |
