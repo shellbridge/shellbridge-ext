@@ -1,5 +1,7 @@
 // Firefox exposes callback-style chrome.* methods; browser.* returns promises in both engines.
 const api = globalThis.browser ?? globalThis.chrome;
+// Failures are logged to the popup's console (right-click the popup -> Inspect), prefixed [ShellBridge:popup].
+const log = globalThis.ShellBridgeLog ?? { error() {} };
 
 const toggle = document.getElementById("toggle");
 const toggleLabel = document.getElementById("toggleLabel");
@@ -242,7 +244,8 @@ async function shouldHideLicense() {
     const [tab] = await api.tabs.query({ active: true, currentWindow: true });
     if (!tab?.url) return false;
     return new URL(tab.url).hostname === HIDDEN_LICENSE_HOST;
-  } catch {
+  } catch (error) {
+    log.error('popup', 'Reading the active tab to decide whether to hide the license card failed', error);
     return false;
   }
 }
@@ -297,6 +300,7 @@ async function activateLicense() {
     status.textContent = "License activated";
   } else {
     // Keep the form (and the entered key) so the user can correct it.
+    log.error('popup', `License activation failed: ${response?.error || 'unknown error'}`, response);
     setLicenseView(false);
     status.textContent = `Activation failed: ${response?.error || "unknown error"}`;
   }
@@ -312,8 +316,11 @@ api.storage.local.get({
   corePromptText.value = protocol.resolveCorePrompt(state.corePrompt);
   userInstructionsText.value = typeof state.userInstructions === "string" ? state.userInstructions : "";
   licenseBox.hidden = await shouldHideLicense();
-  refreshLicense().catch(() => showLicenseUnreachable());
-  refreshWhitelist().catch(() => {});
+  refreshLicense().catch((error) => {
+    log.error('popup', 'Refreshing the license failed; the daemon is likely unreachable', error);
+    showLicenseUnreachable();
+  });
+  refreshWhitelist().catch((error) => log.error('popup', 'Refreshing the whitelist failed', error));
 });
 
 function setCorePromptExpanded(expanded) {
@@ -335,6 +342,9 @@ saveCorePrompt.addEventListener("click", async () => {
     return;
   }
   await api.storage.local.set({ corePrompt: text });
+  if (!text.includes("<shell_call")) {
+    log.error('popup', 'The saved core prompt has no <shell_call> section; ShellBridge cannot run commands from it');
+  }
   status.textContent = text.includes("<shell_call")
     ? "Core prompt saved"
     : "Core prompt saved, but it has no <shell_call> section: ShellBridge cannot run commands from it";
@@ -407,7 +417,7 @@ detectTarget()
   .then((target) => {
     whitelistPath.placeholder = examplePath(target.os);
   })
-  .catch(() => {});
+  .catch((error) => log.error('popup', 'Reading the platform for the path placeholder failed', error));
 
 // "today", "1 day ago", "N days ago" for the last time a whitelisted path ran a command.
 function describeAge(at, now = Date.now()) {
@@ -437,6 +447,7 @@ function whitelistRow(entry) {
       renderWhitelist(response.whitelist);
       status.textContent = "Path removed from the whitelist";
     } else {
+      log.error('popup', `Removing the whitelisted path failed: ${response?.error || 'unknown error'}`, response);
       status.textContent = `Error: ${response?.error || "unknown error"}`;
     }
   });
@@ -467,12 +478,14 @@ whitelistAdd.addEventListener("click", async () => {
     renderWhitelist(response.whitelist);
     status.textContent = "Path whitelisted";
   } else {
+    log.error('popup', `Adding the whitelisted path failed: ${response?.error || 'unknown error'}`, response);
     status.textContent = `Error: ${response?.error || "unknown error"}`;
   }
 });
 
 document.getElementById("activateLicense").addEventListener("click", () => {
   activateLicense().catch((error) => {
+    log.error('popup', 'License activation threw', error);
     setLicenseView(false);
     status.textContent = `Activation failed: ${error.message}`;
   });
@@ -523,7 +536,8 @@ async function sendPromptToActiveTab(makePrompt) {
   let hostname;
   try {
     hostname = new URL(tab.url || "").hostname;
-  } catch {
+  } catch (error) {
+    log.error('popup', 'The active tab has no parsable URL', { url: tab.url, error });
     return { sent: false, error: "This page has no address to send a prompt to." };
   }
   if (!SUPPORTED_HOSTS.includes(hostname)) {
@@ -537,9 +551,11 @@ async function sendPromptToActiveTab(makePrompt) {
   try {
     ensured = await api.runtime.sendMessage({ type: "ENSURE_CONTENT", tabId: tab.id });
   } catch (error) {
+    log.error('popup', 'ENSURE_CONTENT failed', error);
     return { sent: false, error: `Cannot reach the ShellBridge extension: ${error instanceof Error ? error.message : String(error)}.` };
   }
   if (!ensured?.ok) {
+    log.error('popup', `The content script is not running on ${hostname}`, ensured);
     return {
       sent: false,
       error: ensured?.status?.startsWith("refused")
@@ -551,8 +567,10 @@ async function sendPromptToActiveTab(makePrompt) {
   try {
     const prompt = makePrompt(PROVIDER_BY_HOST[hostname]);
     const response = await api.tabs.sendMessage(tab.id, { type: "SEND_PROMPT", prompt });
+    if (!response?.ok) log.error('popup', `SEND_PROMPT was refused on ${hostname}: ${response?.error || 'no error given'}`, response);
     return response?.ok ? { sent: true } : { sent: false, error: response?.error || "Editor unavailable on this page." };
   } catch (error) {
+    log.error('popup', `Sending to the ${hostname} content script threw`, error);
     return { sent: false, error: `Sending failed on ${hostname}: ${error instanceof Error ? error.message : String(error)}.` };
   }
 }
@@ -565,6 +583,7 @@ async function getDaemonFlow() {
   const manifest = await fetchManifest();
   const asset = pickAsset(manifest, target);
   if (!asset) {
+    log.error('popup', `The release list ${manifest.version} has no build for this computer`, target);
     status.textContent = `No ${target.os === "win" ? "Windows" : target.os} ${target.arch} build is published yet.`;
     return;
   }
@@ -586,6 +605,7 @@ getDaemon.addEventListener("click", async () => {
   try {
     await getDaemonFlow();
   } catch (error) {
+    log.error('popup', 'Get daemon failed', error);
     status.textContent = `Get daemon failed: ${error instanceof Error ? error.message : String(error)}`;
   } finally {
     getDaemon.disabled = false;
@@ -598,6 +618,7 @@ document.getElementById("test").addEventListener("click", async () => {
   status.textContent = response.ok
     ? `Connected: ${response.health.workspace}`
     : `Error: ${response.error}`;
+  if (!response.ok) log.error('popup', `Test Connection failed: ${response.error}`, response);
   applyConnectionState(response.ok);
   if (response.ok) {
     showLicense(response.health.license, response.health.providers);

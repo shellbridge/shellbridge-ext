@@ -160,8 +160,8 @@ if (!m.background || !m.background.service_worker) {
   console.error('adapt_manifest_for_firefox: expected a background.service_worker');
   process.exit(1);
 }
-// protocol.js carries the shared helpers that background.js reads from globalThis; it must run first.
-m.background = { scripts: ['adapters/protocol.js', m.background.service_worker] };
+// log.js and protocol.js carry the helpers background.js reads from globalThis; they must run first.
+m.background = { scripts: ['adapters/log.js', 'adapters/protocol.js', m.background.service_worker] };
 
 m.browser_specific_settings = {
   gecko: {

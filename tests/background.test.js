@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const BACKGROUND_JS = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
 // Firefox loads protocol.js as a background script before background.js; Chrome's importScripts does the same job.
 const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
+const LOG_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'log.js'), 'utf8');
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Objects created inside the vm context have another realm's prototypes, so deepStrictEqual would reject
@@ -89,6 +90,9 @@ function boot({ stored = {}, writes = [] } = {}) {
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  vm.runInContext(LOG_JS, sandbox);
+  // These tests drive failure paths on purpose; the extension's error channel would only add noise.
+  sandbox.ShellBridgeLog.setEnabled(false);
   vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(BACKGROUND_JS, sandbox);
   // Returns the response promise; the listener answers through sendResponse.

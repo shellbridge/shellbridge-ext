@@ -12,6 +12,7 @@ const POPUP_HTML = fs.readFileSync(path.join(__dirname, '..', 'popup.html'), 'ut
 const POPUP_JS = fs.readFileSync(path.join(__dirname, '..', 'popup.js'), 'utf8');
 // popup.html loads this before popup.js; it provides the default core prompt and resolver.
 const PROTOCOL_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'protocol.js'), 'utf8');
+const LOG_JS = fs.readFileSync(path.join(__dirname, '..', 'adapters', 'log.js'), 'utf8');
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
 
 // The site's release list, as served from DOWNLOAD_BASE/manifest.json.
@@ -202,6 +203,9 @@ function boot({
 
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  vm.runInContext(LOG_JS, sandbox);
+  // These tests drive failure paths on purpose; the extension's error channel would only add noise.
+  sandbox.ShellBridgeLog.setEnabled(false);
   vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(POPUP_JS, sandbox);
   // Top-level functions of popup.js, for the pure helpers.

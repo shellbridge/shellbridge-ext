@@ -37,27 +37,27 @@
   "content_scripts": [
     {
       "matches": ["https://gemini.google.com/*"],
-      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/gemini.js", "content.js"],
+      "js": ["adapters/log.js", "adapters/protocol.js", "adapters/base.js", "adapters/gemini.js", "content.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://chatgpt.com/*"],
-      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/chatgpt.js", "content.js"],
+      "js": ["adapters/log.js", "adapters/protocol.js", "adapters/base.js", "adapters/chatgpt.js", "content.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://claude.ai/*"],
-      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/claude.js", "content.js"],
+      "js": ["adapters/log.js", "adapters/protocol.js", "adapters/base.js", "adapters/claude.js", "content.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://chat.deepseek.com/*", "https://www.deepseek.com/*"],
-      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/deepseek.js", "content.js"],
+      "js": ["adapters/log.js", "adapters/protocol.js", "adapters/base.js", "adapters/deepseek.js", "content.js"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://copilot.com/*", "https://copilot.cloud.microsoft/*"],
-      "js": ["adapters/protocol.js", "adapters/base.js", "adapters/copilot.js", "content.js"],
+      "js": ["adapters/log.js", "adapters/protocol.js", "adapters/base.js", "adapters/copilot.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

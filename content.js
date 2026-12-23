@@ -5,8 +5,12 @@
   const api = globalThis.browser ?? globalThis.chrome;
   const protocol = window.ShellBridgeProtocol;
   const adapter = window.ShellBridgeAdapter;
+  // Failures are logged to this page's console, prefixed [ShellBridge:content]. A page where the
+  // logger itself failed to load still runs, just without the lines.
+  const log = window.ShellBridgeLog ?? { error() {} };
   if (!protocol || !adapter) {
     // protocol.js / base.js / the provider file must load first.
+    log.error('content', 'protocol.js, base.js or the provider adapter did not load; the content script is inert');
     return;
   }
 
@@ -31,8 +35,9 @@
   // leftover host element (including a dead instance's notice) before mounting.
   try {
     window.__shellbridgeContent?.stop?.();
-  } catch {
+  } catch (error) {
     // The prior instance is unreachable; removing its host below is enough.
+    log.error('content', 'A prior content-script instance failed to stop; taking over anyway', error);
   }
   document.getElementById('shellbridge-root')?.remove();
 
@@ -278,8 +283,9 @@
     try {
       api.storage.onChanged.removeListener(onStorageChanged);
       api.runtime.onMessage.removeListener(onRuntimeMessage);
-    } catch {
+    } catch (error) {
       // Orphaned context: the dead extension cannot see these listeners anyway.
+      log.error('content', 'Removing listeners during release failed', error);
     }
     if (approvalResolve) {
       approvalResolve('deny');
@@ -291,6 +297,7 @@
   // honest final state when re-injection cannot happen.
   function markDead() {
     if (dead) return;
+    log.error('content', 'The extension context is gone (extension reloaded, updated or disabled); this page is orphaned until it is reloaded');
     dead = true;
     releaseWork();
     if (myHost.isConnected) showNotice();
@@ -314,10 +321,19 @@
     try {
       return await api.runtime.sendMessage(message);
     } catch (error) {
-      if (isContextInvalidError(error)) markDead();
+      if (isContextInvalidError(error)) {
+        markDead();
+      } else {
+        // The background listener itself threw, or the message could not be routed.
+        log.error('content', `The ${message?.type} message to the background script failed`, error);
+      }
       throw error;
     }
   }
+
+  // A daemon that is down is logged once per outage: the health check runs every few seconds, and a
+  // line per poll would bury everything else.
+  let healthFailureLogged = false;
 
   async function checkDaemonHealth() {
     if (dead || !contextAlive()) {
@@ -327,8 +343,18 @@
     try {
       const response = await sendMessage({ type: 'TEST_HEALTH' });
       daemonConnected = Boolean(response?.ok);
-    } catch {
+      if (!daemonConnected && !healthFailureLogged) {
+        healthFailureLogged = true;
+        log.error('health', `Daemon health check failed: ${response?.error || 'no reply'}`, response);
+      } else if (daemonConnected) {
+        healthFailureLogged = false;
+      }
+    } catch (error) {
       daemonConnected = false;
+      if (!healthFailureLogged) {
+        healthFailureLogged = true;
+        log.error('health', 'Daemon health check threw', error);
+      }
     }
     updateIndicator();
   }
@@ -348,9 +374,13 @@
   function persistExecuted() {
     if (!contextAlive()) return;
     try {
-      api.storage.local.set({ [EXECUTED_KEY]: executed }).catch(() => {});
-    } catch {
+      api.storage.local.set({ [EXECUTED_KEY]: executed }).catch((error) => {
+        // The executed set is what stops a command running twice after a reload; losing a write is serious.
+        log.error('storage', 'Saving the executed-call set failed; a reload may run an already-run call again', error);
+      });
+    } catch (error) {
       // Dead context; nothing to persist.
+      log.error('storage', 'Writing the executed-call set threw', error);
     }
   }
 
@@ -366,9 +396,12 @@
   function persistPrompted() {
     if (!contextAlive()) return;
     try {
-      api.storage.local.set({ [PROMPTED_KEY]: prompted }).catch(() => {});
-    } catch {
+      api.storage.local.set({ [PROMPTED_KEY]: prompted }).catch((error) => {
+        log.error('storage', 'Saving the prompted-conversations map failed; the panel may offer Send Core Prompt again', error);
+      });
+    } catch (error) {
       // Dead context; nothing to persist.
+      log.error('storage', 'Writing the prompted-conversations map threw', error);
     }
   }
 
@@ -569,7 +602,16 @@
   // Sends one message into the chat. Every provider keeps its own conversation
   // history, so `text` goes to the composer unchanged.
   async function sendToChat(text) {
-    return adapter.insertAndSend(text);
+    let sent;
+    try {
+      sent = await adapter.insertAndSend(text);
+    } catch (error) {
+      // The adapter threw instead of returning { ok:false }: a page build its selectors no longer match.
+      log.error('send', `Inserting a ${String(text || '').length}-char message threw inside the ${adapter.name} adapter`, error);
+      throw error;
+    }
+    if (!sent?.ok) log.error('send', `The ${adapter.name} composer did not take the message: ${sent?.error || 'no error given'}`, sent);
+    return sent;
   }
 
   // `adapter.composerReady()` answers null when the page has no discoverable
@@ -653,9 +695,10 @@
     claimCall(call);
     try {
       await replyFor(call, conversationId);
-    } catch {
+    } catch (error) {
       // The daemon was unreachable. The call stays recorded: it was the model's own clear, and a
       // second answer would be a duplicate. GOAL_GET stays the authority on whether a goal is set.
+      log.error('goal', `Executing the transcript's own <shell_goal action="clear"> failed; it stays recorded`, error);
     } finally {
       clearClaim();
     }
@@ -757,6 +800,13 @@
     if (decision === 'give-up') {
       pendingDeliveries.shift();
       settleDelivery(entry, 'failed');
+      log.error(
+        'delivery',
+        sameConversation
+          ? `Gave up delivering a ${entry.signatures.length}-call result after ${entry.attempts} retr${entry.attempts === 1 ? 'y' : 'ies'}: the composer never took it and the transcript does not show it`
+          : 'Gave up delivering a result: the page moved to another conversation before it could be confirmed',
+        { conversationId: entry.conversationId, landed },
+      );
       // Final either way: the provider cannot tell (the composer still holding
       // the draft is the only evidence, and it says failure), the retry failed
       // too, or the page has left the conversation the result belongs to.
@@ -772,6 +822,7 @@
     try {
       sent = await adapter.insertAndSend(entry.text);
     } catch (error) {
+      log.error('delivery', 'The delivery retry threw inside the adapter', error);
       sent = { ok: false, error: error instanceof Error ? error.message : String(error) };
     } finally {
       deliveryBusy = false;
@@ -915,6 +966,7 @@
       daemonConnected = false;
       updateIndicator();
       setStatus('Error');
+      log.error('exec', `The ${execution?.status === 'license_required' ? 'license check' : 'daemon'} refused <shell_call id="${candidate.id}">`, execution?.error);
       return { exitCode: 1, output: execution?.error || 'ShellBridge request failed', status: 'error' };
     }
 
@@ -1025,6 +1077,7 @@
           daemonConnected = false;
           updateIndicator();
           setStatus('Error');
+          log.error('exec', `Running <shell_call id="${candidate.id}"> threw; the batch continues with this call as its own error result`, error);
           const output = error instanceof Error ? error.message : String(error);
           // If the context died, deliverResult cannot work and the call must stay
           // unrecorded so it is retried after the page or extension reloads.
@@ -1112,12 +1165,14 @@
           }
         }
       }
-    } catch {
+    } catch (error) {
       // Daemon unreachable: the tick keeps retrying until the deadline.
+      log.error('goal', 'Reading or clearing the goal after Stop threw; retrying until the deadline', error);
     }
     if (Date.now() >= until) {
       forcedClear = null;
       setStatus('Error: goal could not be cleared');
+      log.error('goal', `Stop could not confirm the goal is cleared after ${Math.round(FORCED_CLEAR_MS / 1000)} s; the daemon is likely down`);
       renderPanelButton();
       return false;
     }
@@ -1249,8 +1304,9 @@
       } else {
         setStatus(`Error: ${sent.error}`);
       }
-    } catch {
+    } catch (error) {
       // Daemon unreachable: the next check waits another cooldown.
+      log.error('goal', 'The goal check threw; the next check waits another cooldown', error);
     } finally {
       goalPending = false;
     }
@@ -1327,8 +1383,10 @@
     try {
       const response = await sendMessage({ type: 'TEST_HEALTH' });
       if (response?.ok) health = response.health;
-    } catch {
+      else log.error('prompt', `The first prompt goes out without the <environment> block: ${response?.error || 'the daemon did not answer'}`, response);
+    } catch (error) {
       // Daemon unreachable: the bare prompt goes out.
+      log.error('prompt', 'The health read for the <environment> block threw; the bare prompt goes out', error);
     }
     return protocol.buildFirstPrompt({
       basePrompt,
@@ -1344,9 +1402,12 @@
     if (!day || !contextAlive()) return;
     lastUpdateCheck = day;
     try {
-      api.storage.local.set({ [UPDATE_CHECK_KEY]: day }).catch(() => {});
-    } catch {
+      api.storage.local.set({ [UPDATE_CHECK_KEY]: day }).catch((error) => {
+        log.error('storage', 'Saving the update-check day failed; the check may run twice today', error);
+      });
+    } catch (error) {
       // Dead context; the check simply runs again next time.
+      log.error('storage', 'Writing the update-check day threw', error);
     }
   }
 
@@ -1400,8 +1461,10 @@
     try {
       const sent = await sendFirstPrompt(protocol.composePrompt(corePrompt, userInstructions));
       setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
+      if (!sent.ok) log.error('prompt', `Sending the core prompt from the panel failed: ${sent.error}`, sent);
     } catch (error) {
       setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
+      log.error('prompt', 'Sending the core prompt from the panel threw', error);
     } finally {
       if (!dead) {
         sendingPrompt = false;
@@ -1413,6 +1476,7 @@
   stopButton.addEventListener('click', () => {
     if (forcedClear) return;
     forceStop().catch((error) => {
+      log.error('goal', 'Stop threw', error);
       if (!dead) setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
     });
   });
@@ -1430,11 +1494,13 @@
       sendFirstPrompt(prompt, { mark: composed })
         .then((sent) => {
           setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
+          if (!sent.ok) log.error('prompt', `The popup's SEND_PROMPT failed: ${sent.error}`, sent);
           sendResponse({ ok: sent.ok, error: sent.error, handedOff: sent.handedOff === true, url: sent.url });
         })
         .catch((error) => {
           const detail = error instanceof Error ? error.message : String(error);
           setStatus(`Error: ${detail}`);
+          log.error('prompt', 'The popup\'s SEND_PROMPT threw', error);
           sendResponse({ ok: false, error: detail });
         });
       return true;
@@ -1446,7 +1512,8 @@
     try {
       api.storage.onChanged.addListener(onStorageChanged);
       api.runtime.onMessage.addListener(onRuntimeMessage);
-    } catch {
+    } catch (error) {
+      log.error('content', 'Registering listeners failed (orphaned context) on load', error);
       markDead();
       return;
     }
@@ -1463,7 +1530,8 @@
         [USER_INSTRUCTIONS_KEY]: '',
         [UPDATE_CHECK_KEY]: '',
       });
-    } catch {
+    } catch (error) {
+      log.error('storage', 'Reading the initial settings failed', error);
       markDead();
       return;
     }
@@ -1487,14 +1555,19 @@
           sendToChat(handoff).then((sent) => {
             if (dead) return;
             setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
+            if (!sent.ok) log.error('prompt', `The handed-off prompt did not send: ${sent.error}`, sent);
             // This is the chat page the marketing page handed the core prompt to: it is the one
             // that was prompted, so the panel here offers Stop.
             if (sent.ok) markPromptSent(adapter.getConversationId());
+          }).catch((error) => {
+            log.error('prompt', 'Sending the handed-off prompt threw', error);
+            if (!dead) setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
           });
         }
       })
-      .catch(() => {
+      .catch((error) => {
         // Storage failed; still observe so the panel and the loop keep working.
+        log.error('storage', 'The initial settings read failed; the panel starts with defaults', error);
         if (dead) return;
         updateIndicator();
         observe();

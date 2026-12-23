@@ -3,8 +3,11 @@
 const api = globalThis.browser ?? globalThis.chrome;
 
 // Chrome runs this as a classic service worker and loads the shared helpers here. Firefox's event page
-// loads adapters/protocol.js before this file (see publish/publish.sh), so there is nothing to import.
-if (typeof importScripts === 'function') importScripts('adapters/protocol.js');
+// loads adapters/log.js and adapters/protocol.js before this file (see publish/publish.sh), so there is
+// nothing to import. The logger's failures land in the service worker's console: chrome://extensions
+// -> the extension's "Inspect views: service worker", or about:debugging -> Inspect for Firefox.
+if (typeof importScripts === 'function') importScripts('adapters/log.js', 'adapters/protocol.js');
+const log = globalThis.ShellBridgeLog;
 const protocol = globalThis.ShellBridgeProtocol;
 
 const DEFAULTS = {
@@ -23,10 +26,12 @@ const whitelistLoaded = api.storage.local
     whitelist = protocol.pruneWhitelist(raw, Date.now());
     if (!Array.isArray(raw) || raw.length !== whitelist.length) persistWhitelist();
   })
-  .catch(() => {});
+  .catch((error) => log.error('storage', 'Loading the whitelist failed; approvals fail closed until it loads', error));
 
 function persistWhitelist() {
-  api.storage.local.set({ [WHITELIST_KEY]: whitelist }).catch(() => {});
+  api.storage.local
+    .set({ [WHITELIST_KEY]: whitelist })
+    .catch((error) => log.error('storage', 'Saving the whitelist failed; it is lost on the next extension reload', error));
 }
 
 function setWhitelist(next) {
@@ -60,7 +65,9 @@ let keepAliveTimer = null;
 function syncKeepAlive() {
   if (pending.size > 0 && keepAliveTimer === null) {
     keepAliveTimer = setInterval(() => {
-      Promise.resolve(api.runtime.getPlatformInfo?.()).catch(() => {});
+      Promise.resolve(api.runtime.getPlatformInfo?.()).catch(
+        (error) => log.error('background', 'Keepalive call failed; the event page may be unloaded mid-request', error),
+      );
     }, KEEPALIVE_MS);
   } else if (pending.size === 0 && keepAliveTimer !== null) {
     clearInterval(keepAliveTimer);
@@ -87,6 +94,8 @@ function connectHost() {
   port.onDisconnect.addListener((closed) => {
     if (nativePort === port) nativePort = null;
     const reason = closed?.error?.message || api.runtime.lastError?.message || 'host closed the connection';
+    // This is the failure behind every failed command, so it names the request count it strands.
+    log.error('native', `ShellBridge host disconnected: ${reason}`, { strandedRequests: pending.size });
     failPending(`ShellBridge host disconnected: ${reason}`);
   });
   nativePort = port;
@@ -104,6 +113,7 @@ function requestHost(type, fields = {}) {
     try {
       connectHost().postMessage({ req_id, type, ...fields });
     } catch (error) {
+      log.error('native', `Sending the ${type} request to the host failed`, error);
       pending.delete(req_id);
       syncKeepAlive();
       nativePort = null;
@@ -148,7 +158,8 @@ function providerForUrl(url) {
   let hostname;
   try {
     hostname = new URL(url).hostname;
-  } catch {
+  } catch (error) {
+    log.error('background', `A tab URL could not be parsed, so no provider matches it: ${String(url)}`, error);
     return null;
   }
   return PROVIDERS[hostname] || null;
@@ -158,7 +169,11 @@ async function pingContentScript(tabId) {
   try {
     const response = await api.tabs.sendMessage(tabId, { type: 'PING' });
     return Boolean(response?.ok);
-  } catch {
+  } catch (error) {
+    // Tab ids from a sweep can close under the query; that is normal and not worth a line.
+    if (!/receiving end does not exist|no tab with id|message port closed/i.test(String(error?.message || ''))) {
+      log.error('background', `PING to tab ${tabId} failed; its content script will be injected`, error);
+    }
     return false;
   }
 }
@@ -166,7 +181,10 @@ async function pingContentScript(tabId) {
 // Injects the provider's content scripts into a tab whose script is missing or
 // orphaned (e.g. after an extension reload). Returns a short status string.
 async function ensureContentScript(tabId) {
-  const tab = await api.tabs.get(tabId).catch(() => null);
+  const tab = await api.tabs.get(tabId).catch((error) => {
+    log.error('background', `Reading tab ${tabId} failed`, error);
+    return null;
+  });
   if (!tab) return 'no_tab';
   const provider = providerForUrl(tab.url || '');
   if (!provider) return 'unsupported';
@@ -177,13 +195,17 @@ async function ensureContentScript(tabId) {
     return 'injected';
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
+    log.error('background', `Injecting the ${provider.files.length}-file content script into tab ${tabId} was refused`, error);
     return `refused: ${detail}`;
   }
 }
 
 async function sweepProviders() {
   for (const provider of Object.values(PROVIDERS)) {
-    const tabs = await api.tabs.query({ url: provider.matches }).catch(() => []);
+    const tabs = await api.tabs.query({ url: provider.matches }).catch((error) => {
+      log.error('background', `Listing tabs for ${provider.matches} failed`, error);
+      return [];
+    });
     for (const tab of tabs) {
       if (tab.id != null) await ensureContentScript(tab.id);
     }
@@ -191,11 +213,11 @@ async function sweepProviders() {
 }
 
 api.runtime.onInstalled.addListener(() => {
-  sweepProviders().catch(() => {});
+  sweepProviders().catch((error) => log.error('background', 'The install sweep failed', error));
 });
 
 api.runtime.onStartup.addListener(() => {
-  sweepProviders().catch(() => {});
+  sweepProviders().catch((error) => log.error('background', 'The startup sweep failed', error));
 });
 
 async function getSettings() {
@@ -209,8 +231,10 @@ function hostResult(reply, onOk) {
   const body = reply?.body ?? {};
   if (status === 200) return onOk(body);
   if (status === 402) {
+    log.error('native', 'The host refused a request for lack of a license (402)');
     return { ok: false, status: 'license_required', error: 'ShellBridge license required. Enter a key in the popup.' };
   }
+  log.error('native', `The host answered with status ${status}`, body.error || body);
   return { ok: false, error: body.error || `ShellBridge host returned status ${status}` };
 }
 
@@ -225,6 +249,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const status = await ensureContentScript(tabId);
       sendResponse({ ok: status === 'alive' || status === 'injected', status });
     })().catch((error) => {
+      log.error('background', 'ENSURE_CONTENT failed', error);
       sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
     });
     return true;
@@ -293,9 +318,11 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const reply = await requestHost('LICENSE', { key: String(message.key || '').trim() });
         sendResponse(hostResult(reply, (body) => ({ ok: true, license: body.license })));
       } else {
+        log.error('background', `Received an unknown message type: ${String(message?.type)}`);
         sendResponse({ ok: false, error: 'Unknown message type' });
       }
     } catch (error) {
+      log.error('background', `Handling the ${String(message?.type)} message failed`, error);
       sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   })();

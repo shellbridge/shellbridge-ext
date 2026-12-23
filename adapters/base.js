@@ -2,8 +2,13 @@
 // Each provider file describes its DOM with selectors and content.js drives the
 // resulting adapter object through one common interface.
 (() => {
+  // Shared error channel, prefixed per provider. Failures the adapter merely *returns* (no editor, no
+  // send control) are logged once by content.js, which sees them with the conversation at hand; what
+  // is logged here is only what the adapter swallows itself.
+  const log = window.ShellBridgeLog ?? { error() {} };
   const protocol = window.ShellBridgeProtocol;
   if (!protocol) {
+    log.error('adapter', 'ShellBridge protocol.js must load before base.js; no provider adapter can be built');
     throw new Error('ShellBridge protocol.js must load before base.js');
   }
 
@@ -148,7 +153,9 @@
       const nonce = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
       storage.setItem(key, nonce);
       return nonce;
-    } catch {
+    } catch (error) {
+      // Without a nonce the fresh-chat path has no per-tab identity, so two tabs on it merge.
+      log.error('adapter', `sessionStorage is unavailable for the ${name} session nonce; fresh chats in different tabs share one id`, error);
       return '';
     }
   }
@@ -802,9 +809,14 @@
         let wasStreaming = false;
         try {
           wasStreaming = this.isStreaming();
-        } catch {
+        } catch (error) {
+          // Only the DOM-less unit-test harness throws here; a browser page answering wrongly means
+          // the stop-button selector matches something that is not an element.
+          log.error('adapter', `isStreaming threw for ${name}; the send treats the composer as idle`, error);
           wasStreaming = false;
         }
+        // Polled at SEND_POLL_MS for as long as a send takes, so a throw inside it is logged once by
+        // the probe above rather than every pass; here the answer is simply "not streaming".
         const isStreaming = () => {
           try {
             return this.isStreaming();

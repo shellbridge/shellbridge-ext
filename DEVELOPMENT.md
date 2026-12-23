@@ -22,6 +22,28 @@ Tests cover the protocol parser, signatures, and provider adapter configs.
 
 ---
 
+## Error logging
+
+Failure paths write to the browser's console through `adapters/log.js`, so a bug report starts from the console instead of a guess about where the run stopped. Only failures are logged: a healthy session writes nothing.
+
+Every line is prefixed `[ShellBridge:<scope>]`, where the scope says which subsystem failed: `content`, `send`, `delivery`, `exec`, `goal`, `prompt`, `health`, `storage`, the adapter's `adapter`, `native` (the host port), `background` and `popup`. A line carries the message and the error or data that explains it; a thrown `Error` is passed through, so its stack is clickable.
+
+Where the lines land depends on the context, and each context has its own DevTools:
+
+| Context | Open the console |
+| --- | --- |
+| Content script (the chat page) | The page's own DevTools console, and the page must be the extension's; Chrome and Firefox log content-script lines there |
+| Background (service worker / event page) | `chrome://extensions` → the extension's **Inspect views: service worker**; Firefox: `about:debugging` → This Firefox → Inspect |
+| Popup | Right-click the popup and choose **Inspect** |
+
+A failure that repeats — a daemon that stays down, a composer that keeps refusing — is written at most once per 10 s, so a poll every few seconds cannot bury the rest. The dedupe key is the scope, the message and the error text; a different failure is always written.
+
+`log.error` is written for the human reading the console, so the message says what failed and what it costs ("Saving the executed-call set failed; a reload may run an already-run call again"), not just that something threw. When a failure has a user-visible status in the panel, the log line goes next to it, not instead of it.
+
+The test suites switch the channel off with `ShellBridgeLog.setEnabled(false)`: they drive failure paths on purpose, and their output must stay test output.
+
+---
+
 ## Provider adapters
 
 Adapters live in `extension/adapters/`:

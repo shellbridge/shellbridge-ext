@@ -16,10 +16,12 @@ function loadAdapter(provider, location = { origin: 'https://chatgpt.com', pathn
   sandbox.globalThis = sandbox;
   sandbox.location = location;
   vm.createContext(sandbox);
-  for (const file of ['protocol.js', 'base.js', `${provider}.js`]) {
+  for (const file of ['log.js', 'protocol.js', 'base.js', `${provider}.js`]) {
     const source = fs.readFileSync(path.join(__dirname, '..', 'adapters', file), 'utf8');
     vm.runInContext(source, sandbox, { filename: file });
   }
+  // These tests drive failure paths on purpose; the extension's error channel would only add noise.
+  sandbox.ShellBridgeLog.setEnabled(false);
   return sandbox.ShellBridgeAdapter;
 }
 
@@ -32,10 +34,12 @@ function loadAdapterInSandbox(provider, globals = {}) {
   // supplies them. Only the globals a plain browser always has are defaulted.
   Object.assign(sandbox, { setTimeout, clearTimeout, Date }, globals);
   vm.createContext(sandbox);
-  for (const file of ['protocol.js', 'base.js', `${provider}.js`]) {
+  for (const file of ['log.js', 'protocol.js', 'base.js', `${provider}.js`]) {
     const source = fs.readFileSync(path.join(__dirname, '..', 'adapters', file), 'utf8');
     vm.runInContext(source, sandbox, { filename: file });
   }
+  // These tests drive failure paths on purpose; the extension's error channel would only add noise.
+  sandbox.ShellBridgeLog.setEnabled(false);
   return { adapter: sandbox.ShellBridgeAdapter, sandbox };
 }
 
