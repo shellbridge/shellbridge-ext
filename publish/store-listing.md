@@ -18,7 +18,7 @@ fields from their dashboards, not from `manifest.json`: the manifest only carrie
 
 ## Description
 
-ShellBridge lets the chat models you already use in your browser run commands on your own computer. A small local daemon runs on your machine, and this extension connects it to the chat page: the model asks for a shell command, you approve the flow from the floating panel, and the output goes back into the conversation.
+ShellBridge lets the chat models you already use in your browser run commands on your own computer. A small local daemon runs on your machine, and this extension connects it to the chat page: the model asks for a shell command, the daemon runs it, and the output goes back into the conversation. Commands the daemon flags as destructive or as reaching outside your workspace wait for your approval in the floating panel first.
 
 What it does:
 

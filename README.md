@@ -14,7 +14,7 @@
 [![ShellBridge demo: a chat with Gemini writes a file on the local machine](images/demo-poster.jpg)](https://shellbridge.dpax.fr/#demo)
 
 A two-minute walkthrough with Gemini, from the first prompt to a file written on the machine,
-with every command approved from the panel. Click the image, or watch it on
+with the panel showing each command as it runs. Click the image, or watch it on
 [shellbridge.dpax.fr](https://shellbridge.dpax.fr/#demo).
 
 ---
@@ -143,9 +143,21 @@ Purchase a license from the link in the popup.
 
 ---
 
+## Approvals
+
+The daemon analyzes every command before it runs and flags two kinds:
+
+- **destructive patterns**: `rm`, `sudo`, `dd`, `mkfs`, and the SQL keywords `DROP`, `TRUNCATE` and
+  `DELETE FROM`;
+- **path arguments** that resolve outside the workspace.
+
+A flagged command stops in the panel and waits for you. Everything else runs at once, and the running
+card shows it. The check is a fixed list of patterns, not a sandbox: unusual commands, and scripts the
+model obtains and then runs, are not flagged.
+
 ## Whitelisted paths
 
-When a command is blocked, choose one of:
+When a command is flagged, choose one of:
 
 - **Deny**
 - **Whitelist This Path** (trusts the command's resolved working directory)
@@ -155,6 +167,8 @@ Whitelisted paths:
 
 - are stored in local extension storage, so they survive restarts,
 - apply to every conversation,
+- lift the destructive and out-of-workspace checks for a cwd inside them (they do not stop a command that
+  was never flagged, because such a command already ran),
 - are listed, removed, or added in the popup's **Whitelisted paths** card,
 - expire after **15 days** unused. Each command run inside a path refreshes it.
 
