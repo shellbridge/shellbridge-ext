@@ -26,13 +26,13 @@ Tests cover the protocol parser, signatures, and provider adapter configs.
 
 Adapters live in `extension/adapters/`:
 
-- `protocol.js` parses `<shell_call>` and `<shell_goal>` blocks (`parseShellCall`, `callsInText`, `blockCalls`), formats `<shell_result>` and the batched `<shell_result>` list (`formatShellResult`, `formatShellResults`), and holds the batch limits, the core prompt and the pure goal-check and panel helpers
+- `protocol.js` parses `<shell_call>` and `<shell_goal>` blocks (`parseShellCall`, `callsInText`, `blockCalls`), formats `<shell_result>` and the batched `<shell_result>` list (`formatShellResult`, `formatShellResults`), collapses a call seen twice into one (`uniqueCalls`), and holds the batch limits, the core prompt and the pure goal and panel helpers (`goalReminderDue`, `goalReminderCooldown`, `reminderCounter`, `llmSettled`, `goalClearQualifies`, `prunePrompted`)
 - `base.js` holds the shared implementation
 - one file per provider only declares its selectors
 
 | Provider | Composer | Send control | Responses |
 | --- | --- | --- | --- |
-| Gemini | `rich-textarea .ql-editor[contenteditable="true"]` | `button.send-button`, localized `aria-label` | `model-response`; signed-out chats also get the whole transcript replayed (`user-query` / `model-response`) |
+| Gemini | `rich-textarea .ql-editor[contenteditable="true"]` | `button.send-button`, localized `aria-label` | `model-response`; signed-in only, since the signed-out page keeps no conversation |
 | ChatGPT | `#prompt-textarea`, `#mobile-composer-prompt`, `[data-composer-input]` | `button[type="submit"]` or primary-action icon | `data-turn` / `data-markdown-text-style`; logged-out fallback reads code blocks containing `<shell_call>` |
 | DeepSeek | `textarea[name="search"]` | `div[role="button"].ds-button--primary` | Prompt handed off from `www.deepseek.com` through the URL fragment |
 | Copilot | Lexical `contenteditable` (`data-lexical-editor="true"`) | `div[data-composer-send-slot]` on the cloud shell | `data-message-id`; user turns never executed |
@@ -40,6 +40,18 @@ Adapters live in `extension/adapters/`:
 
 > [!IMPORTANT]
 > Copilot renders one code block as two sibling elements: a hidden plaintext copy and the visible block. Hidden duplicates are dropped. Two *visible* identical commands still count as two calls.
+
+### One call judged once
+
+The executed set is only written *after* a call has run, so two renders of one call that reach the
+same scan are both pending, and judging them apart ran the call twice: a single
+`<shell_goal action="clear">` rendered in two turns was cleared twice and answered with two
+`<shell_result>` blocks. `protocol.uniqueCalls` filters the scan's pending list in
+`content.js` — keeping the first call per signature, and the first per `kind`+`id`. The id is part of
+the key because the model matches a result to a call by id, so one id sent twice is one call
+whichever render it came from; the kind is part of it because an exec call and a goal may share an
+id. Two *visible* identical commands with *different* ids stay two calls, as the adapter rule above
+requires.
 
 ### Batching
 
@@ -58,27 +70,75 @@ Anything keyed by node must therefore handle more than one call per node:
 - Delivery records one signature per call. A retry re-sends the whole batched message, and
   `hasUserTurn` matches its tail, so confirmation works unchanged.
 
-### History replay
-
-An adapter opts in with `replayTurnSelector` (plus `replayUserTurnSelector` and the text
-selectors). Only the signed-out Gemini chat does: its backend forwards just the newest message, so
-the model would lose the task the moment a result came back. `content.js` sends every message
-through `adapter.buildPrompt`, which prepends the turns read from the page.
-
-- `replayWhenSelector` gates the replay to the signed-out page (`a[aria-label="Sign in" i]`); a
-  signed-in chat keeps its own history and must not receive copies of it.
-- The new message is fenced in `[shellbridge message]` … `[/shellbridge message]` and read back out
-  with `protocol.replayMessage`, so a replayed turn is never replayed twice.
-- `protocol.fitReplayHistory` caps a turn and the whole transcript: the first prompt stays, the
-  newest turns win, and the pasted prompt stays within what a Quill composer renders reliably.
-
 ### Delivery confirmation
 
 `hasUserTurn` answers whether a result the extension sent is now a user turn on the page, which is
-what lets an unconfirmed send be retried once instead of dropped. It reads `userTurnSelector` and
-`userTurnTextSelector` (optionally narrowed by `transcriptTurnSelector`) first and falls back to the
-replay keys, so a provider that keeps its own history (Claude) can confirm a delivery without
-replaying it — `buildPrompt` and `getTranscript` read only the `replay*` keys.
+what lets an unconfirmed send be retried once instead of dropped. A provider opts in by declaring
+`userTurnSelector` (its user turns) and `userTurnTextSelector` (the node inside a turn that holds the
+message when the turn wraps more than the text). A provider that declares neither returns `null`,
+which is "cannot tell" — never "absent", since reading unknown as absent would send a result twice.
+
+### The goal reminder and Stop
+
+While a goal is set the loop asks the model to continue or clear it. That reminder is only sent when
+the model is genuinely idle, and `protocol` owns the whole decision:
+
+- **`goalReminderDue`** answers "may a reminder go out now?" — false for every busy flag (`enabled`,
+  `goalPending`, `streaming`, `inFlight`, `awaitingApproval`, `llmBusy`, `pendingWork`, `composing`,
+  `hidden`), otherwise `now - lastActivityAt >= cooldownMs`. `goalCheckDue` is a thin delegate
+  mapping `idleMs → cooldownMs`, kept for the older callers and tests.
+- **`goalReminderCooldown`** spaces them out: 0 reminders → 20 s, 1 → 30 s, 2 → 40 s … capped at
+  5 min. The count lives in `reminderState[conversationId]` and is reset **only when the goal
+  changes** — a different text, a clear, or a new core prompt. `reminderCounter` keeps the count for
+  an identical goal text, so a model that re-emits the same `<shell_goal action="set">` cannot reset
+  its own backoff. It is in memory only: a reload restarts at 20 s, the safe direction.
+- **`llmSettled`** decides whether the newest reply has stopped changing. `content.js` samples
+  `adapter.newestResponseSample()` (`{ count, key, length }`) on every tick and requires neither the
+  turn count nor the key to change and the text to grow by fewer than 12 characters for 6 s. Growth,
+  not equality: ChatGPT keeps churning spinners and timers into the bubble. `llmBusyNow()` adds the
+  second line of defence — `adapter.draftText()` (a draft means the user is typing or a result is
+  stalled), `adapter.composerReady() === false` (a stream holds the composer), and the delivery
+  queue. Everything is re-checked after the `GOAL_GET` await.
+- **`goalClearQualifies`** honours a `<shell_goal action="clear">` that sits anywhere in the
+  transcript, before any reminder is sent. Its input is one whole-transcript scan in document order,
+  so ordering is by position, not by stored signature — which is what survives Claude's
+  `/new → /chat/<uuid>` move, where the conversation id inside `signatureOf` changes.
+  `scanGoalCalls()` builds that list behind a cheap `/<shell_goal/` prefilter and caches it on
+  `conversationId + count + newest key + newest length`, so an unchanged chat is walked once per
+  cooldown at most. A clear that follows the goal's own `set` is executed if unrecorded and never
+  reminded about, and its `<shell_result>` is **not** delivered: the model already saw that clear,
+  so a second result is exactly the duplicate this file must never reintroduce. A clear already in
+  the executed set is treated as cleared, with no `<shell_result>` either — its delivery may simply
+  have failed. The verdict also reports `notMine` when a newer `set` has appeared after the origin,
+  i.e. another instance owns the goal now; the origin is dropped and the DOM floor is adopted so a
+  stale clear is never re-answered. One caveat drives this whole path: with the daemon down, the
+  recorded entries guarantee no duplicate answer, while `GOAL_GET` still decides whether a goal is
+  set.
+
+**Stop** (`forceStop`) clears the goal from the panel and halts shell work without touching the
+chat's own stop control: the approval promise resolves `deny`, `pendingDeliveries` is emptied (the
+entries stay recorded, so nothing is re-sent), the unsent exec calls of the window are recorded
+`aborted`, a running command's result stays unpasted (`runExec` returns null once `stopped`), and a
+batch in flight stops after its current reply (`abortBatch`) without pasting its report back
+(`stopped`). The calls it did finish are recorded `aborted`, so no later scan runs them again. No
+latch is needed: `Exec` refuses every later call with *No goal set*.
+`retryForcedClear` reads the goal back (`GOAL_GET → GOAL_CLEAR → GOAL_GET`) instead of trusting the
+clear, because the daemon may be restarting; the tick keeps retrying for 60 s. The panel button is
+driven by `renderPanelButton()` off the persisted `promptedConversations` map: **Send Core Prompt**
+until the core prompt is sent for the conversation, then **Stop**; after a confirmed Stop the entry
+is dropped and the button returns. `markPromptSent` records a conversation, and `syncRoute` carries
+that to the id a fresh chat lands on (`/new → /chat/<uuid>`, `/app → /app/<id>`).
+
+### Conversation ids
+
+`getConversationId` takes the id from the URL path. A provider whose fresh chat lives on a path with
+no conversation in it declares that path in `sessionScopedPaths` (matched exactly, so Copilot's `/`
+and `/chat` do not swallow the conversations below them); with `sessionScopedRoot` the id then gets a
+per-tab nonce. A provider whose fresh path is the *prefix* of the id path — Gemini's `/app` becomes
+`/app/<id>` on the first send, so the id segment appears after the page loads — declares it in
+`sessionScopedPrefixes` instead, which covers the path and everything below it. The whole fresh-chat
+window must resolve to one id: if the id changed at that move, the goal would be orphaned and a
+delivered result would read as *Conversation changed*.
 
 ### Response keys
 

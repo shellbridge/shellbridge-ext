@@ -294,12 +294,123 @@ For now, only acknowledge your role and await the user's instructions in one con
 
   // Idle time after which a goal check is sent while a goal is set.
   const GOAL_IDLE_MS = 20000;
+  // Each reminder a model ignores spaces the next one further out: 20 s, 30 s,
+  // 40 s … A model that is happy to be idle must not be nagged every 20 s.
+  const GOAL_BACKOFF_STEP_MS = 10000;
+  const GOAL_BACKOFF_MAX_MS = 5 * 60 * 1000;
+
+  // 0 reminders sent -> 20 s, 1 -> 30 s, 2 -> 40 s … capped at 5 min.
+  function goalReminderCooldown(sentCount) {
+    const count = Number(sentCount);
+    const steps = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    return Math.min(GOAL_IDLE_MS + steps * GOAL_BACKOFF_STEP_MS, GOAL_BACKOFF_MAX_MS);
+  }
+
+  // The backoff carried by one conversation's goal. A different goal text — or a
+  // corrupt stored value — starts again at 0; the same text keeps its count, so
+  // a model that re-emits an identical <shell_goal action="set"> cannot reset
+  // its own backoff.
+  function reminderCounter(state, goalText) {
+    const text = typeof goalText === 'string' ? goalText : '';
+    const count =
+      state && typeof state === 'object' && state.goalText === text && Number.isInteger(state.count) && state.count >= 0
+        ? state.count
+        : 0;
+    return { goalText: text, count };
+  }
 
   // True when a goal check should be sent now: a goal may be set, nothing is streaming or running,
-  // no approval is waiting, no goal read is already in flight, and the session has been idle long enough.
-  function goalCheckDue({ now, lastActivityAt, idleMs, streaming, inFlight, awaitingApproval, enabled, goalPending }) {
+  // no approval is waiting, no goal read is already in flight, and the session has been idle for the
+  // conversation's cooldown. Every busy signal is its own flag so the caller decides what "busy"
+  // means; `composing` (a draft in the composer) and `hidden` (a background tab) are never pasted into.
+  function goalReminderDue({
+    now,
+    lastActivityAt,
+    cooldownMs = GOAL_IDLE_MS,
+    enabled,
+    goalPending,
+    streaming,
+    inFlight,
+    awaitingApproval,
+    llmBusy,
+    pendingWork,
+    composing,
+    hidden,
+  }) {
     if (!enabled || streaming || inFlight || awaitingApproval || goalPending) return false;
-    return now - lastActivityAt >= idleMs;
+    if (llmBusy || pendingWork || composing || hidden) return false;
+    return now - lastActivityAt >= cooldownMs;
+  }
+
+  // The original name, kept as a delegate so every existing caller and test is untouched.
+  function goalCheckDue({ now, lastActivityAt, idleMs, ...rest }) {
+    return goalReminderDue({ now, lastActivityAt, cooldownMs: idleMs, ...rest });
+  }
+
+  // Whether the newest model response has stopped changing. `prev` is the sample
+  // the last call returned; growth is compared in characters rather than by
+  // equality because some providers keep churning spinners and timers into the
+  // bubble, so its textContent is never stable even after the model finished.
+  // The response is settled once its count, key and length have held still for
+  // `settleMs`, where a shorter length or a changed count/key restarts the wait.
+  function llmSettled({ prev, count, key, length, now, settleMs = 0, minGrowth = 1 }) {
+    const current = {
+      count: Number.isFinite(count) ? count : 0,
+      key: key === undefined ? null : key,
+      length: Number.isFinite(length) ? Math.max(0, length) : 0,
+    };
+    const restart = () => ({ settled: false, sample: { ...current, at: now } });
+    if (!prev || typeof prev !== 'object') return restart();
+    if (current.count !== prev.count || current.key !== prev.key) return restart();
+    if (current.length < prev.length) return restart();
+    if (current.length - prev.length >= minGrowth) return restart();
+    const at = Number.isFinite(prev.at) ? prev.at : now;
+    return { settled: now - at >= settleMs, sample: { ...current, at } };
+  }
+
+  // The goal clear the transcript already answers. `calls` is one whole-transcript
+  // scan in document order, so ordering is decided by position rather than by
+  // stored signatures — which is what makes this survive a provider that moves
+  // the chat to its own URL (the conversation id inside `signatureOf` changes
+  // there). `origin` is the set call this instance applied; the floor is the
+  // last set matching it (by id, then signature, then goal text).
+  //
+  // Returns `{ clear }`, `{ notMine: true }` or `{ clear: null }`:
+  //  - `clear`      the first clear that follows the floor; answer it.
+  //  - `notMine`    this origin's own set is still in the transcript but is not
+  //                 the last set, so another instance has claimed the goal since.
+  //                 The caller drops its origin and goes back to the DOM floor.
+  //  - `clear: null` nothing to answer. With no origin (a reload, a goal set in
+  //                 another tab) the floor is the last set still shown; with no
+  //                 set anywhere, there is nothing to answer — it is safer to
+  //                 remind than to stop reminding.
+  function goalClearQualifies({ calls, origin }) {
+    const list = (Array.isArray(calls) ? calls : []).filter((call) => call && call.kind === 'goal');
+    const lastSet = (predicate) => {
+      let found = null;
+      for (const call of list) {
+        if (call.action === 'set' && predicate(call)) found = call;
+      }
+      return found;
+    };
+    let floor = null;
+    if (origin && typeof origin === 'object') {
+      if (origin.id !== null && origin.id !== undefined) {
+        floor = lastSet((call) => call.id === origin.id);
+      }
+      if (!floor && origin.signature) floor = lastSet((call) => call.signature === origin.signature);
+      if (!floor && typeof origin.goalText === 'string') {
+        floor = lastSet((call) => call.cmd === origin.goalText);
+      }
+    }
+    const earliest = lastSet(() => true);
+    if (!earliest) return { clear: null };
+    if (floor && floor !== earliest) return { notMine: true, origin: earliest };
+    if (!floor) floor = earliest;
+    for (let index = list.indexOf(floor) + 1; index < list.length; index += 1) {
+      if (list[index].action === 'clear') return { clear: list[index] };
+    }
+    return { clear: null };
   }
 
   // What to do about a result whose send was not confirmed. `landed` is what
@@ -321,13 +432,42 @@ For now, only acknowledge your role and await the user's instructions in one con
   }
 
   // The message that asks the model to finish or clear a goal it has left set.
+  // It lists the three choices with a concrete call for the third: a task that
+  // needs this computer can be picked up again right here. The example body is
+  // `pwd`, never `command here` — that string is a placeholder, so a copied call
+  // carrying it would be silently ignored.
   function buildGoalCheck(goal) {
     return [
       'ShellBridge goal check. The goal is still set:',
       goal,
-      'ShellBridge has been idle. If the goal is complete, clear it with a <shell_goal> call using action="clear" and a new id.',
-      'If it is not complete, continue the task with a new <shell_call> using a new id.',
+      'ShellBridge has been idle. Choose one:',
+      '1. If the goal is complete, clear it with <shell_goal id="<new id>" action="clear"></shell_goal>.',
+      '2. If it is not complete, continue the task with a new <shell_call> using a new id.',
+      '3. If the task needs this computer, launch system commands now. Example:',
+      '<shell_call id="12" cwd="." timeout="120">pwd</shell_call>',
+      'ShellBridge runs each <shell_call> and returns one <shell_result> per id.',
     ].join('\n');
+  }
+
+  // The persisted sent-core-prompt map: conversationId -> { at }. Keeps only
+  // well-formed entries, drops the ones older than `maxAgeMs` and, past
+  // `maxEntries`, the oldest. A corrupt stored value yields {}.
+  const PROMPTED_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+  const PROMPTED_MAX_ENTRIES = 50;
+
+  function prunePrompted(record, now, maxAgeMs = PROMPTED_MAX_AGE_MS, maxEntries = PROMPTED_MAX_ENTRIES) {
+    const source = record && typeof record === 'object' && !Array.isArray(record) ? record : {};
+    const entries = [];
+    for (const [id, value] of Object.entries(source)) {
+      if (!id || !value || typeof value !== 'object') continue;
+      const at = Number(value.at);
+      if (!Number.isFinite(at) || at <= 0) continue;
+      if (now - at > maxAgeMs) continue;
+      entries.push([id, { at }]);
+    }
+    entries.sort((a, b) => b[1].at - a[1].at);
+    const kept = Number.isFinite(maxEntries) && maxEntries >= 0 ? Math.floor(maxEntries) : PROMPTED_MAX_ENTRIES;
+    return Object.fromEntries(entries.slice(0, kept));
   }
 
   // "12s" or "1m 05s": the elapsed time shown on the running panel.
@@ -353,6 +493,34 @@ For now, only acknowledge your role and await the user's instructions in one con
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
     return hash.toString(16).padStart(8, '0');
+  }
+
+  // One batch's calls without the same call judged twice. The executed set is
+  // only written after a call runs, so two renders of one call that reach a scan
+  // together both become pending: judging them apart sent the model two
+  // <shell_result> blocks for a single goal clear. A call is the same call when
+  // its signature repeats, or when it carries the same id as an earlier call of
+  // the same kind — the id is what the model matches a result to, so one id sent
+  // twice is one call whichever render it came from. The kind is part of the
+  // key: an exec call and a goal may share an id and are still two calls. A
+  // call the adapter could not give an id has only its signature to go on.
+  function uniqueCalls(pending) {
+    const seenSignatures = new Set();
+    const seenIds = new Set();
+    const calls = [];
+    for (const call of Array.isArray(pending) ? pending : []) {
+      if (call.signature) {
+        if (seenSignatures.has(call.signature)) continue;
+        seenSignatures.add(call.signature);
+      }
+      if (call.id !== null && call.id !== undefined) {
+        const key = `${call.kind}\u0000${call.id}`;
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+      }
+      calls.push(call);
+    }
+    return calls;
   }
 
   // The first prompt tells the model which machine its commands run on, so it
@@ -495,6 +663,16 @@ For now, only acknowledge your role and await the user's instructions in one con
     DEFAULT_CORE_PROMPT,
     WHITELIST_MAX_AGE_MS,
     GOAL_IDLE_MS,
+    GOAL_BACKOFF_STEP_MS,
+    GOAL_BACKOFF_MAX_MS,
+    PROMPTED_MAX_AGE_MS,
+    PROMPTED_MAX_ENTRIES,
+    goalReminderCooldown,
+    reminderCounter,
+    goalReminderDue,
+    llmSettled,
+    goalClearQualifies,
+    prunePrompted,
     MISSING_ID_MESSAGE,
     BATCH_MAX_CALLS,
     BATCH_MAX_RESULT_CHARS,
@@ -511,6 +689,7 @@ For now, only acknowledge your role and await the user's instructions in one con
     formatElapsed,
     truncateCommand,
     signatureOf,
+    uniqueCalls,
     environmentBlock,
     appendEnvironment,
     localDateKey,

@@ -15,6 +15,8 @@
   const RESPONSE_WINDOW = 3;
   const MAX_CONVERSATIONS = 20;
   const EXECUTED_KEY = 'executed';
+  // Conversations whose core prompt was sent: the panel then offers Stop instead of Send Core Prompt.
+  const PROMPTED_KEY = 'promptedConversations';
   const CORE_PROMPT_KEY = 'corePrompt';
   const USER_INSTRUCTIONS_KEY = 'userInstructions';
   // The local day (YYYY-MM-DD) the update check was last sent; see protocol.buildFirstPrompt.
@@ -60,7 +62,9 @@
       .shellbridge-notice.hidden { display: none; }
       .row { display:flex; align-items:center; gap:8px; }
       button { border:0; border-radius:8px; padding:7px 9px; cursor:pointer; }
+      button[hidden] { display:none; }
       .insert { margin-left:auto; background:#3c4043; color:#e8eaed; }
+      .stop { margin-left:auto; background:#a50e0e; color:#fff; }
       .status { margin-left:4px; color:#bdc1c6; }
       .status-dot { width:10px; height:10px; border-radius:50%; flex-shrink:0; background:#ea4335; }
       .status-dot.connected { background:#34a853; }
@@ -89,6 +93,7 @@
         <span class="status-dot" id="statusIndicator" title="ShellBridge OFF"></span>
         <span class="status" id="status">Idle</span>
         <button class="insert" id="insert">Send Core Prompt</button>
+        <button class="stop" id="stop" hidden>Stop</button>
       </div>
       <div class="card" id="approval">
         <strong>Approval required</strong>
@@ -122,10 +127,18 @@
   const runningCmdLabel = shadow.getElementById('runningCmd');
   const runningMeta = shadow.getElementById('runningMeta');
   const elapsedLabel = shadow.getElementById('elapsed');
+  const insertButton = shadow.getElementById('insert');
+  const stopButton = shadow.getElementById('stop');
 
   const state = { enabled: false };
-  // How often the goal check looks at the session; the idle rule itself lives in protocol.goalCheckDue.
+  // How often the goal check looks at the session; the idle rule itself lives in protocol.goalReminderDue.
   const GOAL_TICK_MS = 2000;
+  // How long the newest reply must hold still before a goal check may paste into the chat. A long
+  // generation keeps repainting spinners and timers, so equality is never reached: growth decides.
+  const LLM_SETTLE_MS = 6000;
+  const RESPONSE_GROWTH_MIN_CHARS = 12;
+  // How long a Stop keeps retrying a goal clear the daemon could not confirm (it may be restarting).
+  const FORCED_CLEAR_MS = 60_000;
   let daemonConnected = false;
   let inFlight = false;
   let approvalResolve = null;
@@ -133,7 +146,7 @@
   let healthTimer = null;
   let goalTimer = null;
   let goalPending = false;
-  // Any streaming, command, result or goal check resets this; a goal check waits for GOAL_IDLE_MS of quiet.
+  // Any streaming, command, result or goal check resets this; a goal check waits for a full cooldown of quiet.
   let lastActivityAt = Date.now();
   let runningTicker = null;
   let runningSince = 0;
@@ -141,6 +154,28 @@
   let dead = false;
   // The in-page claim this instance owns, so it is only ever cleared by its owner.
   let currentClaim = null;
+  // The whole-transcript goal-call scan, cached on the transcript shape and reset by every record.
+  let goalScanCache = null;
+  // A core prompt is being sent; both panel buttons stay disabled until it resolves.
+  let sendingPrompt = false;
+  // The newest reply's sample, fed to protocol.llmSettled on every tick.
+  let responseSample = null;
+  // The model's `<shell_goal action="set">` this instance applied, so a later clear can be placed after it.
+  let goalOrigin = null;
+  // Reminder backoff per conversation: { goalText, count }. In memory only, so a reload restarts the
+  // 20 s cooldown — the safe direction.
+  let reminderState = {};
+  // A Stop the daemon has not confirmed yet: the goal is read back rather than assumed cleared.
+  let forcedClear = null;
+  // A Stop clicked mid-batch: the rest of the snapshot is recorded 'aborted' and nothing is delivered.
+  let abortBatch = false;
+  // A Stop landed while a batch was running: its collected results are not pasted back.
+  let stopped = false;
+  // A core prompt was sent to a fresh chat path (/new, /app); once the route carries the real
+  // conversation id, that id is marked prompted too, so the panel does not offer to send it again.
+  let promptSentWatch = null;
+  // Conversation ids whose core prompt was sent, persisted: { [conversationId]: { at } }.
+  let prompted = {};
 
   // Several calls of one batch may share one block node, so the claim is a list
   // of signatures rather than one: claiming a call appends to it, and clearing
@@ -192,6 +227,24 @@
     statusIndicator.classList.toggle('disabled', !state.enabled);
     if (!state.enabled) statusIndicator.title = 'ShellBridge OFF';
     else statusIndicator.title = daemonConnected ? 'Daemon connected' : 'Daemon disconnected';
+    renderPanelButton();
+  }
+
+  // Whether this conversation already has its core prompt, so the panel offers Stop instead.
+  function promptSentHere() {
+    return Boolean(prompted[adapter.getConversationId()]);
+  }
+
+  // The panel shows one button at a time: Send Core Prompt until the core prompt is sent, then Stop.
+  // A Stop the daemon has not confirmed yet keeps saying so, so the user is never told it worked.
+  function renderPanelButton() {
+    // One button at a time: while the prompt is going out, Send Core Prompt stays and is disabled.
+    const sent = promptSentHere() && !sendingPrompt;
+    insertButton.hidden = sent;
+    stopButton.hidden = !sent;
+    insertButton.disabled = sendingPrompt;
+    stopButton.disabled = Boolean(forcedClear) || sendingPrompt;
+    stopButton.textContent = forcedClear ? 'Stopping…' : 'Stop';
   }
 
   function showNotice() {
@@ -213,6 +266,13 @@
     // A dead instance cannot confirm a delivery; its placeholder entries stay
     // recorded as 'pending_delivery', which never re-offers the call.
     pendingDeliveries.length = 0;
+    // A released instance owns no run state; the persisted `prompted` map is what survives it.
+    forcedClear = null;
+    abortBatch = false;
+    stopped = false;
+    responseSample = null;
+    goalOrigin = null;
+    promptSentWatch = null;
     observer?.disconnect();
     observer = null;
     try {
@@ -297,8 +357,60 @@
   function recordExecuted(conversationId, key, status) {
     const bucket = executed[conversationId] || (executed[conversationId] = {});
     bucket[key] = { at: Date.now(), status };
+    // The whole-transcript goal scan answers with these recorded states, so its cache goes with them.
+    goalScanCache = null;
     pruneExecuted();
     persistExecuted();
+  }
+
+  function persistPrompted() {
+    if (!contextAlive()) return;
+    try {
+      api.storage.local.set({ [PROMPTED_KEY]: prompted }).catch(() => {});
+    } catch {
+      // Dead context; nothing to persist.
+    }
+  }
+
+  // Records that `conversationId` has its core prompt, and starts the loop fresh for that session:
+  // a new prompt means a new task, so no stale origin, claim, backoff or settle sample survives it.
+  function markPromptSent(conversationId) {
+    prompted[conversationId] = { at: Date.now() };
+    prompted = protocol.prunePrompted(prompted, Date.now());
+    delete reminderState[conversationId];
+    goalOrigin = null;
+    abortBatch = false;
+    stopped = false;
+    forcedClear = null;
+    responseSample = null;
+    lastCallToken = null;
+    // A fresh chat moves to its own URL on the first message; the id it lands on is prompted too.
+    promptSentWatch = conversationId ? { from: conversationId } : null;
+    persistPrompted();
+    renderPanelButton();
+  }
+
+  // The URL may move the chat to its own conversation id (/new -> /chat/<uuid>, /app -> /app/<id>,
+  // or a fresh Copilot chat). The panel follows it, and a prompted fresh path marks its successor.
+  function syncRoute() {
+    if (!promptSentWatch) {
+      renderPanelButton();
+      return;
+    }
+    const conversationId = adapter.getConversationId();
+    if (!conversationId || conversationId === promptSentWatch.from) {
+      renderPanelButton();
+      return;
+    }
+    // The id the chat landed on is the one prompted, and the fresh path it left is not: leaving both
+    // would offer Stop on a path that no longer holds the conversation.
+    const { from } = promptSentWatch;
+    promptSentWatch = null;
+    if (!prompted[conversationId]) prompted[conversationId] = { at: Date.now() };
+    delete prompted[from];
+    prompted = protocol.prunePrompted(prompted, Date.now());
+    persistPrompted();
+    renderPanelButton();
   }
 
   // Call ids share the conversation's executed bucket under an "id:" key. Signatures are hex, so the two never collide.
@@ -427,7 +539,10 @@
         pending.push({ ...call, signature, responseIndex: index, responseKey: key, ordinal });
       }
     }
-    return { pending, responseCount: responses.length, newestKey };
+    // One call rendered twice reaches a scan as two pending calls, because the
+    // executed set is only written once a call has run. Judging them apart sent
+    // the model two results for one goal clear.
+    return { pending: protocol.uniqueCalls(pending), responseCount: responses.length, newestKey };
   }
 
   // Stability gate: a call is executed only once the set of pending calls has
@@ -451,15 +566,99 @@
     return { settled, pending, responseCount: scan.responseCount, newestKey: scan.newestKey };
   }
 
-  // Sends one message into the chat. A provider whose backend forwards only the
-  // newest message (the signed-out Gemini chat) gets the whole conversation
-  // replayed in front of it; every other provider receives `text` unchanged.
-  // The transcript is read here, at send time, so it includes the reply the
-  // result is answering. The built prompt is returned so a retry re-sends
-  // exactly the message a first attempt may have delivered.
+  // Sends one message into the chat. Every provider keeps its own conversation
+  // history, so `text` goes to the composer unchanged.
   async function sendToChat(text) {
-    const prompt = adapter.buildPrompt(text);
-    return { ...(await adapter.insertAndSend(prompt)), prompt };
+    return adapter.insertAndSend(text);
+  }
+
+  // `adapter.composerReady()` answers null when the page has no discoverable
+  // control; a provider method that is missing entirely is equally unknown.
+  function composerReady() {
+    return typeof adapter.composerReady === 'function' ? adapter.composerReady() : null;
+  }
+
+  function draftText() {
+    return typeof adapter.draftText === 'function' ? adapter.draftText() : '';
+  }
+
+  // Whether the model is genuinely busy with something a reminder would derail: a stream, a result
+  // still on its way to the chat, a draft in the composer (the user typing, or a stalled result), or
+  // a composer a stream is holding. Every provider that cannot tell must not be read as busy.
+  function llmBusyNow() {
+    if (adapter.isStreaming()) return true;
+    if (deliveryBusy || pendingDeliveries.length) return true;
+    if (draftText().trim()) return true;
+    if (composerReady() === false) return true;
+    return false;
+  }
+
+  // Samples the newest reply on every tick, even when no reminder is due, so the settle window starts
+  // the moment its growth stops rather than when the cooldown expires.
+  function responseSettled() {
+    const sample = adapter.newestResponseSample?.() || null;
+    if (!sample) {
+      responseSample = null;
+      // No reply at all: nothing can be mid-stream in the transcript, and a stream is caught elsewhere.
+      return true;
+    }
+    const verdict = protocol.llmSettled({
+      prev: responseSample,
+      count: sample.count,
+      key: sample.key,
+      length: sample.length,
+      now: Date.now(),
+      settleMs: LLM_SETTLE_MS,
+      minGrowth: RESPONSE_GROWTH_MIN_CHARS,
+    });
+    responseSample = verdict.sample;
+    return verdict.settled;
+  }
+
+  // Every goal call in the transcript, in document order, each with the signature the executed set
+  // would key it by. Only the goal calls matter here, so the expensive walk over a turn's
+  // descendants is skipped for the ~99 % of turns that carry no goal tag. The result is cached on
+  // the transcript shape, so an unchanged chat is walked once per cooldown at most.
+  function scanGoalCalls() {
+    const conversationId = adapter.getConversationId();
+    const responses = adapter.getModelResponses();
+    const sample = adapter.newestResponseSample?.() || null;
+    const cacheKey = `${conversationId}\u0000${responses.length}\u0000${sample ? sample.key : ''}\u0000${sample ? sample.length : 0}`;
+    if (goalScanCache && goalScanCache.key === cacheKey) return goalScanCache.calls;
+    const bucket = executed[conversationId] || {};
+    const calls = [];
+    for (let index = 0; index < responses.length; index += 1) {
+      const el = responses[index];
+      if (!/<shell_goal\b/i.test(el.textContent || '')) continue;
+      const key = responseKeyOf(el, index);
+      adapter.findShellCalls(el).forEach((call, ordinal) => {
+        if (call.kind !== 'goal') return;
+        const signature = protocol.signatureOf(conversationId, key, ordinal, call.cmd, call.cwd);
+        calls.push({ ...call, signature, executed: Boolean(bucket[signature]) });
+      });
+    }
+    goalScanCache = { key: cacheKey, calls };
+    return calls;
+  }
+
+  // Executes a goal call the transcript already carries but this instance never answered — a clear
+  // it missed, which is why the reminder is not sent. It is claimed before the first await and
+  // recorded before delivery, so two live instances can never answer one call twice — the same
+  // duplicate-safety pattern the batch loop uses.
+  async function executeClear(call, conversationId) {
+    // The model gets nothing for this one: a second <shell_result> for a clear it already saw is the
+    // bug this file must never reintroduce. The recording is what stops it being offered again.
+    if (call.id !== null) recordExecuted(conversationId, idKey(call.id), 'done');
+    recordExecuted(conversationId, call.signature, 'done');
+    claimCall(call);
+    try {
+      await replyFor(call, conversationId);
+    } catch {
+      // The daemon was unreachable. The call stays recorded: it was the model's own clear, and a
+      // second answer would be a duplicate. GOAL_GET stays the authority on whether a goal is set.
+    } finally {
+      clearClaim();
+    }
   }
 
   // A delivery whose send could not be confirmed is not reported as a failure:
@@ -477,7 +676,7 @@
   const DELIVERY_RECHECK_MS = 1200;
 
   // Results whose send was not confirmed, oldest first. Each entry holds the
-  // prompt that was sent, so a retry re-sends the identical message.
+  // text that was sent, so a retry re-sends the identical message.
   const pendingDeliveries = [];
   let deliveryTimer = null;
   let deliveryBusy = false;
@@ -526,7 +725,7 @@
       scheduleDeliveryRetry(1000);
       return;
     }
-    const landed = adapter.hasUserTurn(entry.prompt);
+    const landed = adapter.hasUserTurn(entry.text);
     // The page may have moved to another conversation (a first message opens
     // its own URL). Its transcript can still prove the message landed, but
     // nothing may be re-pasted into a chat the result was not addressed to.
@@ -565,13 +764,13 @@
       if (pendingDeliveries.length) scheduleDeliveryRetry(0);
       return;
     }
-    // decision === 'retry' — one attempt on the same prompt.
+    // decision === 'retry' — one attempt on the same message.
     entry.attempts += 1;
     setStatus('Retrying…');
     deliveryBusy = true;
     let sent;
     try {
-      sent = await adapter.insertAndSend(entry.prompt);
+      sent = await adapter.insertAndSend(entry.text);
     } catch (error) {
       sent = { ok: false, error: error instanceof Error ? error.message : String(error) };
     } finally {
@@ -620,7 +819,7 @@
         conversationId,
         signatures,
         statuses: outcomes,
-        prompt: sent.prompt,
+        text,
         attempts: 0,
         confirmed: false,
       });
@@ -629,7 +828,9 @@
     }
   }
 
-  // Sets or clears the conversation goal. Returns what the model reads back.
+  // Sets or clears the conversation goal. Returns what the model reads back. The backoff and the
+  // origin follow only a confirmed change: the same goal text keeps its reminder count, so a model
+  // re-emitting an identical <shell_goal action="set"> cannot reset its own backoff.
   async function applyGoal(candidate, conversationId) {
     if (!candidate.action) {
       return { exitCode: 1, output: 'Unknown goal action: use action="set" or action="clear".', status: 'error' };
@@ -639,6 +840,18 @@
       : await sendMessage({ type: 'GOAL_CLEAR', conversation_id: conversationId });
     if (!reply?.ok) {
       return { exitCode: 1, output: reply?.error || 'ShellBridge request failed', status: 'error' };
+    }
+    if (candidate.action === 'set') {
+      reminderState[conversationId] = protocol.reminderCounter(reminderState[conversationId], candidate.cmd);
+      goalOrigin = {
+        conversationId,
+        id: candidate.id,
+        signature: candidate.signature,
+        goalText: candidate.cmd,
+      };
+    } else {
+      delete reminderState[conversationId];
+      goalOrigin = null;
     }
     return {
       exitCode: 0,
@@ -708,6 +921,8 @@
     daemonConnected = true;
     updateIndicator();
     setStatus('Idle');
+    // The batch loop was stopped while this call ran: its own report would overwrite the Stop's.
+    if (stopped) return null;
     return {
       exitCode: execution.result?.exit_code ?? 1,
       output: execution.result?.output || '',
@@ -737,6 +952,8 @@
       scheduleScan(1000);
       return;
     }
+    // The panel follows a fresh chat's move to its own URL, which can happen while a scan runs.
+    syncRoute();
     if (!state.enabled) return;
     if (adapter.isStreaming()) {
       lastCallToken = null;
@@ -772,6 +989,9 @@
       const outcomes = {};
       let chars = 0;
       let exhausted = false;
+      // Stop can land while this batch runs: its card closes and its report becomes moot, but the
+      // outcome is still worth recording, so the loop finishes the calls it already started.
+      stopped = false;
       for (let index = 0; index < snapshot.length; index += 1) {
         const candidate = snapshot[index];
         // The output limit ends the batch where it is reached: this call and the
@@ -784,6 +1004,17 @@
         try {
           reply = await replyFor(candidate, conversationId, index + 1, snapshot.length);
           if (dead) return;
+          if (abortBatch) {
+            // Stop was clicked mid-batch: every call still outstanding is recorded 'aborted' so the
+            // scan never runs it, and nothing at all is delivered. The loop is left here, not
+            // returned from, so the instance's own release still runs.
+            for (const rest of snapshot.slice(index)) {
+              recordExecuted(conversationId, rest.signature, 'aborted');
+            }
+            abortBatch = false;
+            exhausted = true;
+            break;
+          }
           if (!reply) {
             // The instance was released mid-call: nothing is delivered and the
             // call stays unrecorded, exactly as one call was handled before.
@@ -813,15 +1044,26 @@
       // A call that never ran leaves its id unrecorded, so it can run after the
       // next reply. The responses still holding calls are held until a newer
       // one exists, so the leftovers cannot run before the model sees this batch.
-      if (exhausted || capped) {
-        deferCalls(outcome.pending.slice(results.length).map((candidate) => candidate.responseKey), outcome);
-      }
-      if (results.length) {
-        await deliverAndRecord(protocol.formatShellResults(results), {
-          conversationId,
-          signatures: snapshot.slice(0, results.length).map((candidate) => candidate.signature),
-          outcomes,
-        });
+      // A stopped batch delivers nothing: its report is about a run the user ended. The calls it did
+      // finish are still recorded, so no later scan runs them a second time.
+      if (stopped) {
+        if (results.length) {
+          settleDelivery(
+            { conversationId, signatures: snapshot.slice(0, results.length).map((candidate) => candidate.signature), statuses: outcomes },
+            'aborted',
+          );
+        }
+      } else {
+        if (exhausted || capped) {
+          deferCalls(outcome.pending.slice(results.length).map((candidate) => candidate.responseKey), outcome);
+        }
+        if (results.length) {
+          await deliverAndRecord(protocol.formatShellResults(results), {
+            conversationId,
+            signatures: snapshot.slice(0, results.length).map((candidate) => candidate.signature),
+            outcomes,
+          });
+        }
       }
     } finally {
       hideRunning();
@@ -833,34 +1075,184 @@
     }
   }
 
-  // Asks the model to finish or clear a goal it has left set. Runs on a timer; the idle rule is in
-  // protocol.goalCheckDue, and a check counts as activity, so the next one waits another idle period.
-  async function goalTick() {
-    if (dead) return;
-    const due = protocol.goalCheckDue({
-      now: Date.now(),
-      lastActivityAt,
-      idleMs: protocol.GOAL_IDLE_MS,
-      streaming: adapter.isStreaming(),
-      inFlight,
-      awaitingApproval: approvalResolve !== null,
-      enabled: state.enabled,
-      goalPending,
-    });
-    if (!due) return;
-    goalPending = true;
+  // The goal is proven gone: the run is over, so the panel offers Send Core Prompt again and the
+  // reminder state for the stopped conversation goes with it.
+  function confirmStopped(conversationId) {
+    forcedClear = null;
+    delete prompted[conversationId];
+    delete reminderState[conversationId];
+    goalOrigin = null;
+    persistPrompted();
+    renderPanelButton();
+  }
+
+  // Reads the goal back after a clear rather than trusting the clear: the daemon may be restarting, so
+  // "cleared" is only proven by a read that finds no goal. Gives up after FORCED_CLEAR_MS and returns
+  // true when the goal is gone.
+  async function retryForcedClear() {
+    if (!forcedClear) return true;
+    const { conversationId, until } = forcedClear;
+    const goalGone = (reply) => Boolean(reply?.ok) && !reply.set;
     try {
-      const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: adapter.getConversationId() });
-      if (dead) return;
+      const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
+      if (dead) return false;
+      if (goalGone(goal)) {
+        confirmStopped(conversationId);
+        return true;
+      }
       if (goal?.ok && goal.set) {
-        const sent = await sendToChat(protocol.buildGoalCheck(goal.goal));
-        if (!sent.ok) setStatus(`Error: ${sent.error}`);
+        const cleared = await sendMessage({ type: 'GOAL_CLEAR', conversation_id: conversationId });
+        if (dead) return false;
+        if (cleared?.ok) {
+          const check = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
+          if (dead) return false;
+          if (goalGone(check)) {
+            confirmStopped(conversationId);
+            return true;
+          }
+        }
       }
     } catch {
-      // Daemon unreachable: the next check waits for another idle period.
+      // Daemon unreachable: the tick keeps retrying until the deadline.
+    }
+    if (Date.now() >= until) {
+      forcedClear = null;
+      setStatus('Error: goal could not be cleared');
+      renderPanelButton();
+      return false;
+    }
+    return false;
+  }
+
+  // The Stop button: force-clears the goal and halts shell work now. Nothing is sent to the chat's
+  // own stop control — the goal is gone from the daemon, so every later <shell_call> is already
+  // refused with "No goal set", which is exactly what the core prompt documents.
+  async function forceStop() {
+    const conversationId = adapter.getConversationId();
+    responseSample = null;
+    deferral = null;
+    lastCallToken = null;
+    // Only meaningful mid-batch: the loop reads `abortBatch` right after a reply and `stopped`
+    // before pasting a report back.
+    abortBatch = inFlight;
+    stopped = inFlight;
+    approvalCard.classList.remove('visible');
+    if (approvalResolve) {
+      approvalResolve('deny');
+      approvalResolve = null;
+    }
+    // Queued results are dropped (their entries stay recorded, so they are never re-sent) and the
+    // unsent exec calls of the window are recorded 'aborted', so a scan cannot re-offer them: a
+    // command the model cannot drive any more must not run. A goal call is left to the loop — a
+    // clear is still useful after a Stop, and a set is refused for lack of a goal anyway.
+    pendingDeliveries.length = 0;
+    clearTimeout(deliveryTimer);
+    deliveryTimer = null;
+    for (const call of pendingCalls(conversationId).pending) {
+      if (call.kind === 'exec') recordExecuted(conversationId, call.signature, 'aborted');
+    }
+    hideRunning();
+    forcedClear = { conversationId, until: Date.now() + FORCED_CLEAR_MS };
+    setStatus('Stopping…');
+    renderPanelButton();
+    const cleared = await retryForcedClear();
+    if (dead) return;
+    setStatus(cleared ? 'Stopped' : 'Goal still set — retrying');
+    renderPanelButton();
+    touchActivity();
+  }
+
+  // Asks the model to finish or clear a goal it has left set. Runs on a timer. A reminder goes out
+  // only when the model is genuinely idle: nothing streaming, no settled reply still growing, no
+  // command, approval, queued result or draft in the way, after a per-conversation backoff. A clear
+  // the transcript already answers is honoured first, wherever it sits in the transcript.
+  async function goalTick() {
+    if (dead) return;
+    syncRoute();
+    // A Stop the daemon never confirmed keeps being retried before anything else happens.
+    if (forcedClear) {
+      await retryForcedClear();
+      renderPanelButton();
+      return;
+    }
+    if (!state.enabled) return;
+    // Never paste into a background tab: a hidden page's timers are throttled and its composer is stale.
+    if (document.visibilityState !== 'visible') return;
+    if (inFlight || approvalResolve || goalPending) return;
+    if (adapter.isStreaming()) {
+      responseSample = null;
+      touchActivity();
+      return;
+    }
+    if (!responseSettled()) return;
+    if (llmBusyNow()) return;
+    const conversationId = adapter.getConversationId();
+    if (pendingCalls(conversationId).pending.length) {
+      // A call is about to run: the batch loop owns the session, not a reminder.
+      scheduleScan(0);
+      return;
+    }
+
+    const cooldownMs = protocol.goalReminderCooldown(reminderState[conversationId]?.count ?? 0);
+    if (!protocol.goalReminderDue({
+      now: Date.now(),
+      lastActivityAt,
+      cooldownMs,
+      enabled: state.enabled,
+      goalPending,
+      streaming: false,
+      inFlight,
+      awaitingApproval: false,
+      llmBusy: false,
+      pendingWork: false,
+      composing: false,
+      hidden: false,
+    })) return;
+
+    goalPending = true;
+    try {
+      const goal = await sendMessage({ type: 'GOAL_GET', conversation_id: conversationId });
+      if (dead) return;
+      if (!goal?.ok || !goal.set) {
+        // No goal: the run is over (the model cleared it, or another tab did), so the panel offers
+        // Send Core Prompt again. The backoff entry goes with it.
+        delete reminderState[conversationId];
+        goalOrigin = null;
+        if (prompted[conversationId]) {
+          delete prompted[conversationId];
+          persistPrompted();
+        }
+        return;
+      }
+      // Re-check everything the await could have invalidated, the Stop included.
+      if (adapter.isStreaming() || llmBusyNow() || !responseSettled() || forcedClear) return;
+      const next = protocol.reminderCounter(reminderState[conversationId], goal.goal);
+      if (Date.now() - lastActivityAt < protocol.goalReminderCooldown(next.count)) return;
+
+      // A clear the model already issued is answered instead of being nagged about. Its recorded
+      // state decides delivery only: either way the reminder is not sent. A refusal is not this
+      // instance's clear: another instance owns the goal, so the backoff goes on as usual.
+      const verdict = protocol.goalClearQualifies({ calls: scanGoalCalls(), origin: goalOrigin });
+      // Adopt the goal this instance could not place: without the DOM's own last set as the origin,
+      // every later tick would re-answer the same stale clear. A stale origin starts over the same way.
+      if (verdict.notMine) goalOrigin = null;
+      if (!goalOrigin && verdict.origin) goalOrigin = { ...verdict.origin, conversationId };
+      if (verdict.clear) {
+        if (!verdict.clear.executed) await executeClear(verdict.clear, conversationId);
+        return;
+      }
+
+      const sent = await sendToChat(protocol.buildGoalCheck(goal.goal));
+      if (sent.ok) {
+        reminderState[conversationId] = { goalText: goal.goal, count: next.count + 1 };
+        touchActivity();
+      } else {
+        setStatus(`Error: ${sent.error}`);
+      }
+    } catch {
+      // Daemon unreachable: the next check waits another cooldown.
     } finally {
       goalPending = false;
-      touchActivity();
     }
   }
 
@@ -905,6 +1297,10 @@
     }
     if (changes[UPDATE_CHECK_KEY]) {
       lastUpdateCheck = typeof changes[UPDATE_CHECK_KEY].newValue === 'string' ? changes[UPDATE_CHECK_KEY].newValue : '';
+    }
+    if (changes[PROMPTED_KEY]) {
+      prompted = protocol.prunePrompted(changes[PROMPTED_KEY].newValue, Date.now());
+      renderPanelButton();
     }
     if (!changes.enabled) return;
     const nextEnabled = Boolean(changes.enabled.newValue);
@@ -977,8 +1373,10 @@
 
   // Every first-turn send goes through here so the environment block is built
   // once, in this script: the panel button, the popup's SEND_PROMPT and the
-  // install prompt all end up carrying the same context.
-  async function sendFirstPrompt(basePrompt) {
+  // install prompt all end up carrying the same context. `mark` records the
+  // conversation as prompted — the core prompt does, the popup's install steps
+  // do not; a handoff marks the receiving chat page, never the marketing page.
+  async function sendFirstPrompt(basePrompt, { mark = true } = {}) {
     setStatus('Sending…');
     const built = await buildFirstPrompt(basePrompt);
     if (dead) return { ok: false, error: 'ShellBridge disconnected' };
@@ -989,17 +1387,34 @@
       return { ok: true, handedOff: true, url };
     }
     const sent = await sendToChat(built.text);
-    if (sent.ok) rememberUpdateCheck(built.checkedOn);
+    if (sent.ok) {
+      rememberUpdateCheck(built.checkedOn);
+      if (mark) markPromptSent(adapter.getConversationId());
+    }
     return sent;
   }
 
-  shadow.getElementById('insert').addEventListener('click', async () => {
+  insertButton.addEventListener('click', async () => {
+    sendingPrompt = true;
+    renderPanelButton();
     try {
       const sent = await sendFirstPrompt(protocol.composePrompt(corePrompt, userInstructions));
       setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
     } catch (error) {
       setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (!dead) {
+        sendingPrompt = false;
+        renderPanelButton();
+      }
     }
+  });
+
+  stopButton.addEventListener('click', () => {
+    if (forcedClear) return;
+    forceStop().catch((error) => {
+      if (!dead) setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    });
   });
 
   function onRuntimeMessage(message, _sender, sendResponse) {
@@ -1008,10 +1423,11 @@
       return;
     }
     if (message?.type === 'SEND_PROMPT') {
-      const prompt = typeof message.prompt === 'string'
-        ? message.prompt
-        : protocol.composePrompt(corePrompt, userInstructions);
-      sendFirstPrompt(prompt)
+      // A prompt sent by the popup as text is its own message (an install step), so it must not
+      // claim the conversation's core prompt.
+      const composed = typeof message.prompt !== 'string';
+      const prompt = composed ? protocol.composePrompt(corePrompt, userInstructions) : message.prompt;
+      sendFirstPrompt(prompt, { mark: composed })
         .then((sent) => {
           setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
           sendResponse({ ok: sent.ok, error: sent.error, handedOff: sent.handedOff === true, url: sent.url });
@@ -1042,6 +1458,7 @@
       initial = api.storage.local.get({
         enabled: false,
         [EXECUTED_KEY]: {},
+        [PROMPTED_KEY]: {},
         [CORE_PROMPT_KEY]: '',
         [USER_INSTRUCTIONS_KEY]: '',
         [UPDATE_CHECK_KEY]: '',
@@ -1060,6 +1477,7 @@
         lastUpdateCheck = typeof stored[UPDATE_CHECK_KEY] === 'string' ? stored[UPDATE_CHECK_KEY] : '';
         const saved = stored[EXECUTED_KEY];
         executed = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+        prompted = protocol.prunePrompted(stored[PROMPTED_KEY], Date.now());
         updateIndicator();
         checkDaemonHealth();
         observe();
@@ -1069,6 +1487,9 @@
           sendToChat(handoff).then((sent) => {
             if (dead) return;
             setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
+            // This is the chat page the marketing page handed the core prompt to: it is the one
+            // that was prompted, so the panel here offers Stop.
+            if (sent.ok) markPromptSent(adapter.getConversationId());
           });
         }
       })

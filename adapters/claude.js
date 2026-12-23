@@ -29,7 +29,7 @@
 // The transcript is virtualized (data-rs-index, data-rocksteady-sizer), so an
 // array position stops meaning the same turn once old rows unmount. That is
 // why the signature keys on data-turn-key instead. The provider keeps the
-// conversation on its side, so nothing is ever replayed.
+// conversation on its side, so every message is sent as typed.
 //
 // A fresh chat starts at /new and gets /chat/<uuid> once the first message is
 // sent, so the path is the real conversation id for every chat that has one.
@@ -96,13 +96,11 @@ window.ShellBridgeAdapter = window.ShellBridgeAdapterBase.create({
     '[data-cds="ChatComposerActions"]',
     'form',
   ].join(', '),
-  // The backend keeps the conversation, so history is never replayed and
-  // buildPrompt stays an identity — declaring replayTurnSelector here would feed
-  // every earlier turn back to the model. These two keys only let content.js
-  // answer "did this result become a user turn?" after a send it could not
-  // observe, which is what the retry path needs. The two entries nest, so the
-  // outer data-cds container is the turn and its inner test id supplies the
-  // text; a build that drops either attribute still reads correctly.
+  // These two keys let content.js answer "did this result become a user turn?"
+  // after a send it could not observe, which is what the retry path needs. The
+  // two entries nest, so the outer data-cds container is the turn and its inner
+  // test id supplies the text; a build that drops either attribute still reads
+  // correctly.
   userTurnSelector: '[data-cds="UserMessage"], [data-testid="user-message"]',
   userTurnTextSelector: '[data-testid="user-message"]',
 });

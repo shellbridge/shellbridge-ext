@@ -14,15 +14,16 @@
   // next control (or Enter) is tried. Re-rendering a composer after a send is
   // not instant; 500 ms was too short for real builds.
   const COMPOSER_CONSUME_MS = 1500;
-  // A replayed conversation puts tens of kilobytes in the composer, and a
-  // framework needs proportionally longer to ingest the paste and submit it.
-  // The confirmation window therefore grows with the payload past a threshold
-  // that a plain <shell_result> never reaches.
+  // A large paste puts tens of kilobytes in the composer, and a framework needs
+  // proportionally longer to ingest it and submit it. The confirmation window
+  // therefore grows with the payload past a threshold that a plain
+  // <shell_result> never reaches.
   const SEND_CONFIRM_CHARS_PER_MS = 8;
   const SEND_CONFIRM_THRESHOLD_CHARS = 4000;
   const SEND_CONFIRM_MAX_MS = 8000;
   // The last characters of the message an already-rendered user turn is matched
-  // on: the part fitReplayHistory never clips.
+  // on: a long message is compared by its tail, which identifies it well enough
+  // and keeps a large paste from being searched in full on every poll.
   const HAS_USER_TURN_TAIL_CHARS = 200;
   // How far up from the composer the structural send-button search walks.
   const COMPOSER_ANCESTOR_DEPTH = 12;
@@ -64,8 +65,8 @@
   }
 
   // The window a send gets to prove itself. A small result keeps the floor; a
-  // long replay gets up to the cap, because the composer has to ingest the
-  // whole paste before it can submit it.
+  // large paste gets up to the cap, because the composer has to ingest the
+  // whole payload before it can submit it.
   function sendConfirmMs(payload) {
     const len = String(payload || '').length;
     if (len <= SEND_CONFIRM_THRESHOLD_CHARS) return COMPOSER_CONSUME_MS;
@@ -152,29 +153,12 @@
     }
   }
 
-  // One transcript turn's text. A provider declares the node that holds the
-  // message when the turn element wraps more than the text (controls, labels,
-  // an attachment strip), because reading the turn itself would replay them.
+  // One user turn's text. A provider declares the node that holds the message
+  // when the turn element wraps more than the text (controls, labels, an
+  // attachment strip), because reading the turn itself would include them.
   function transcriptTurnText(turn, textSelector) {
     const node = textSelector ? turn.querySelector?.(textSelector) : null;
     return String((node || turn).textContent || '').trim();
-  }
-
-  // The conversation so far, in document order, as the model should read it.
-  // A turn the extension sent carries the replay fence of the request that
-  // produced it; it is unwrapped back to the message it actually held, because
-  // keeping the fence would nest every earlier replay inside the next one and
-  // grow the transcript quadratically instead of linearly.
-  function transcriptTurns({ turnSelector, userTurnSelector, userTextSelector, assistantTextSelector }) {
-    if (!turnSelector) return [];
-    const turns = [];
-    for (const turn of outermostElements(document.querySelectorAll(turnSelector))) {
-      const isUser = Boolean(userTurnSelector && turn.matches?.(userTurnSelector));
-      const text = transcriptTurnText(turn, isUser ? userTextSelector : assistantTextSelector);
-      if (!text) continue;
-      turns.push({ role: isUser ? 'user' : 'assistant', text: isUser ? protocol.replayMessage(text) : text });
-    }
-    return turns;
   }
 
   function findEditor(selector) {
@@ -396,10 +380,10 @@
   // A framework may accept a write and paint it many frames later, so this must
   // cover observed render latency, not just the dispatch.
   const INSERT_SETTLE_MS = 400;
-  // A replayed conversation can be tens of kilobytes, and Quill renders a paste
-  // of that size slower than a one-line result. The settle window therefore
-  // grows with the payload, capped so a composer that ignores the write is still
-  // reported within a few seconds instead of stalling the loop.
+  // A large paste can be tens of kilobytes, and Quill renders a paste of that
+  // size slower than a one-line result. The settle window therefore grows with
+  // the payload, capped so a composer that ignores the write is still reported
+  // within a few seconds instead of stalling the loop.
   const INSERT_SETTLE_CHARS_PER_MS = 20;
   const INSERT_SETTLE_MAX_MS = 4000;
 
@@ -408,7 +392,7 @@
     return Math.min(scaled, INSERT_SETTLE_MAX_MS);
   }
   // A draft that has landed must still read as one copy this long afterwards,
-  // so a framework that replays its model over the DOM cannot double it once
+  // so a framework that re-renders its model over the DOM cannot double it once
   // the insert has reported success.
   const INSERT_STABLE_MS = 250;
   const INSERT_POLL_MS = 25;
@@ -468,8 +452,8 @@
 
   // A single copy that a framework re-renders from its model can still turn
   // into two a frame later. The count must therefore hold for the whole window,
-  // not just be observed once — and one bad reading is final, because a replay
-  // that has happened does not undo itself.
+  // not just be observed once — and one bad reading is final, because a
+  // duplicate write that has happened does not undo itself.
   async function waitForStableCopies(editor, text, count) {
     const deadline = Date.now() + INSERT_STABLE_MS;
     while (Date.now() < deadline) {
@@ -563,7 +547,7 @@
     return recoverDraft(editor, payload);
   }
 
-  // A build that renders one write twice — a model replay over the DOM, or a
+  // A build that renders one write twice — a model re-render over the DOM, or a
   // paste handled along with the editing command — cannot be trusted to honour
   // the channel that doubled it. The composer is cleared and the draft written
   // once through the editing command instead. Passing or failing, the composer
@@ -607,24 +591,19 @@
       chatUrl,
       codeSelector = DEFAULT_CODE_SELECTOR,
       fallbackResponseSelector,
-      // Providers whose backend keeps no conversation state (the signed-out
-      // Gemini chat only forwards the newest message) receive the whole
-      // transcript with every request. A provider opts in by declaring the
-      // selectors of its tool call and reply text, and by the state in which
-      // the backend forgets: a provider that remembers must not get its own
-      // history replayed back as duplicates.
-      replayTurnSelector,
-      replayUserTurnSelector,
-      replayUserTextSelector,
-      replayAssistantTextSelector,
-      replayWhenSelector,
-      replayMaxChars,
-      replayTurnMaxChars,
       sessionScopedRoot = false,
       // Paths (after trailing-slash trimming) whose URL carries no conversation
       // identity. The empty string is the root path "/". Copilot keeps every
       // fresh chat on "/chat" until it is created, so that path qualifies too.
       sessionScopedPaths = [''],
+      // Extra placeholders for a provider that gives a chat an id segment only
+      // once it exists (Gemini's fresh chat is "/app" and becomes "/app/<id>").
+      // A placeholder path also covers the paths made by appending segments to
+      // it, so the whole fresh-chat window — before and after the id appears —
+      // resolves to the same tab session instead of changing the conversation
+      // id mid-session. Declaring the bare "/app" instead would cover only the
+      // page before the first send.
+      sessionScopedPrefixes = [],
       composerScopeSelector = DEFAULT_COMPOSER_SCOPE_SELECTOR,
       // The attribute a provider stamps on a rendered turn to identify it. A
       // virtualized transcript unmounts old turns, so the array position is not
@@ -632,14 +611,10 @@
       // declared here. Builds disagree on its name (data-message-id,
       // data-turn-key), so it cannot stay hard-coded.
       responseKeyAttribute = 'data-message-id',
-      // Turns that let a provider which keeps its own history still answer "is
-      // this message on the page now?". Replay is a separate concern below: a
-      // provider may declare these without replaying, and then only hasUserTurn
-      // reads them, never getTranscript. `transcriptTurnSelector` selects every
-      // turn, `userTurnSelector` filters the user ones, and
-      // `userTurnTextSelector` is the node inside a user turn that holds the
-      // message when the turn wraps more than the text.
-      transcriptTurnSelector,
+      // Turns that let the adapter answer "is this message on the page now?".
+      // `userTurnSelector` selects the user turns, and `userTurnTextSelector` is
+      // the node inside a user turn that holds the message when the turn wraps
+      // more than the text. A provider that declares neither cannot tell.
       userTurnSelector,
       userTurnTextSelector,
     } = config;
@@ -665,7 +640,13 @@
 
       getConversationId() {
         const path = window.location.pathname.replace(/\/+$/, '');
-        if (!sessionScopedPaths.includes(path)) return `${window.location.origin}${path}`;
+        // The literal paths are matched exactly (Copilot's fresh "/" and "/chat"
+        // must not swallow every conversation below them); a prefix covers its
+        // own path and anything built from it.
+        const scoped =
+          sessionScopedPaths.includes(path) ||
+          sessionScopedPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+        if (!scoped) return `${window.location.origin}${path}`;
         const base = `${window.location.origin}${path}`;
         const nonce = sessionScopedRoot ? sessionNonce(name) : '';
         return nonce ? `${base}#session=${nonce}` : base;
@@ -679,29 +660,42 @@
         return false;
       },
 
-      // The conversation so far, for a provider whose backend only forwards the
-      // newest message. Empty unless the provider opts in and the page is in the
-      // state it declared: replaying to a session that keeps its own history
-      // would feed every earlier turn back to the model a second time.
-      getTranscript() {
-        if (!replayTurnSelector) return [];
-        if (replayWhenSelector && !document.querySelector(replayWhenSelector)) return [];
-        return transcriptTurns({
-          turnSelector: replayTurnSelector,
-          userTurnSelector: replayUserTurnSelector,
-          userTextSelector: config.replayUserTextSelector,
-          assistantTextSelector: config.replayAssistantTextSelector,
-        });
+      // The newest model response as a cheap growth signal: how many turns there
+      // are, the last one's stable key and the length of its text. The goal loop
+      // samples this on every tick to tell a reply that is still being written
+      // from one that has stopped changing. Null when the page shows no reply.
+      newestResponseSample() {
+        const responses = this.getModelResponses();
+        if (!responses.length) return null;
+        const last = responses[responses.length - 1];
+        const key = this.responseKey(last) ?? responses.length - 1;
+        return { count: responses.length, key, length: String(last?.textContent || '').length };
       },
 
-      // The message to put in the composer: the transcript followed by `text`,
-      // or `text` itself for a provider that keeps its own conversation state.
-      buildPrompt(text) {
-        if (!replayTurnSelector) return String(text || '');
-        return protocol.buildReplayPrompt(this.getTranscript(), text, {
-          maxChars: replayMaxChars,
-          turnMaxChars: replayTurnMaxChars,
-        });
+      // The live composer's text: a non-empty draft means the user is typing or
+      // a result is stalled there, so nothing may be pasted over it. '' when
+      // the page has no composer.
+      draftText() {
+        return editorText(findEditor(editorSelector));
+      },
+
+      // Whether the composer can take a message right now, read the same way
+      // insertAndSend's loop reads it: an enabled, visible send control that is
+      // not currently acting as stop. `false` means a stream or a disabled
+      // control holds the composer; `null` means there is no editor, or no
+      // discoverable control, so the answer is unknown and must never be read
+      // as busy.
+      composerReady() {
+        const editor = findEditor(editorSelector);
+        if (!editor) return null;
+        const buttons = sendButtons(sendButtonSelector, editor, composerScopeSelector);
+        if (!buttons.length) return null;
+        return buttons.some(
+          (button) =>
+            !(stopButtonSelector && button.matches?.(stopButtonSelector)) &&
+            !isDisabled(button, sendDisabledSelector) &&
+            isVisible(button),
+        );
       },
 
       // Never a union: if any tagged turn exists, only tagged turns are
@@ -899,32 +893,21 @@
         return { ok: false, error: 'Send button not found' };
       },
 
-      // Whether the page already shows `text` as a user turn. Providers whose
-      // backend keeps no conversation state replay the whole transcript in
-      // front of every message, so the rendered user turn holds the message the
-      // replay wrapped — compared the way every other transcript read compares
-      // it, through replayMessage, so a landed message cannot look absent.
-      // The tail is what fitReplayHistory never clips.
-      // A provider that keeps its own history can still answer: it declares the
-      // transcript and user turns directly, and then reading them says nothing
-      // about replaying (getTranscript and buildPrompt read only the replay*
-      // keys). That matters on a host which gives a fresh chat its own URL only
-      // once the first message is sent, because the conversation id changes
-      // exactly when the confirmation is needed and "unknown" then costs the
-      // result.
+      // Whether the page already shows `text` as a user turn. It matters on a
+      // host that gives a fresh chat its own URL only once the first message is
+      // sent, because the conversation id changes exactly when the confirmation
+      // is needed; an answer beats "unknown" there, and no send is duplicated.
+      // The message is compared by its normalized tail, so the extras a turn
+      // renders (a timestamp, controls) never have to match.
       // `false` is "not there", `null` is "this provider cannot tell": the
       // caller must never read unknown as absent and send a result twice.
       hasUserTurn(text) {
-        const turnSelector = transcriptTurnSelector || userTurnSelector || replayTurnSelector;
-        const userSelector = userTurnSelector || replayUserTurnSelector;
-        if (!turnSelector || !userSelector) return null;
-        const textSelector = userTurnTextSelector || replayUserTextSelector;
-        const whole = normalizedText(protocol.replayMessage(String(text || '')));
-        if (!whole) return null;
-        const needle = whole.slice(-HAS_USER_TURN_TAIL_CHARS);
-        for (const turn of outermostElements(document.querySelectorAll(turnSelector))) {
-          if (!turn.matches?.(userSelector)) continue;
-          const shown = transcriptTurnText(turn, textSelector);
+        if (!userTurnSelector) return null;
+        const needle = normalizedText(String(text || '')).slice(-HAS_USER_TURN_TAIL_CHARS);
+        if (!needle) return null;
+        for (const turn of outermostElements(document.querySelectorAll(userTurnSelector))) {
+          if (!turn.matches?.(userTurnSelector)) continue;
+          const shown = transcriptTurnText(turn, userTurnTextSelector);
           if (normalizedText(shown).includes(needle)) return true;
         }
         return false;

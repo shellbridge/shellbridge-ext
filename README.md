@@ -54,9 +54,9 @@ flowchart LR
 > [!NOTE]
 > Only Gemini is free. Every other provider needs an activated license before the daemon runs its commands.
 >
-> **Signed-out Gemini** does not send the conversation to the model: each request carries only the newest
-> message. ShellBridge therefore replays the whole transcript in front of every message it sends there, so the
-> model keeps the task across the results it receives. The signed-in chat has its own history and is left alone.
+> **Gemini must be signed in.** The signed-out page forwards only the newest message to the model, so the model
+> loses the task as soon as a result comes back and a multi-step session cannot run there. The signed-in chat
+> keeps its own history; sign in before you click **Send Core Prompt**.
 
 ---
 
@@ -66,7 +66,7 @@ flowchart LR
 2. Load the extension in `chrome://extensions`.
 3. Open the popup and click **Test Connection**.
 4. Turn **ShellBridge ON**.
-5. Open a supported provider and click **Send Core Prompt** in the panel.
+5. Open a supported provider and click **Send Core Prompt** in the panel. Once it has been sent the button becomes **Stop**, which ends the run at any time.
 
 ---
 
@@ -185,15 +185,15 @@ Every write and send is checked, not assumed.
 
 | Area | Guarantee |
 | --- | --- |
-| Send | The click is a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a long replayed transcript gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. |
+| Send | The click is a full pointer/mouse/click sequence. Success is reported once the composer empties **or** the provider starts generating. The confirmation window scales with the message (1.5 s up to 8 s), so a large paste gets the time it needs. An unconfirmed result is checked against the transcript and retried **once**; only if that fails does the panel show *Composer did not submit*. |
 | Paste | The result must appear **exactly once** in the composer (whitespace ignored). A doubled write is cleared and rewritten through another channel, or reported as an error. A doubled `<shell_result>` is never sent. |
 | Batching | A response may carry several calls: one fenced block each, or several calls in one block. They run one at a time in the order given and all their results are pasted back together in **one** message, matched by `id`. A batch is capped at **6 calls / 32K** result characters; the rest stay pending and run after the model replies. A flagged call keeps its own approval card and the batch continues once it is decided. |
 | Execution | A `shell_call` runs only after the set of pending calls is unchanged across **two scans**. |
-| Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. |
-| Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set and the chat has been idle for 20 s, a goal check asks the model to finish or clear it. |
+| Call ids | Every `shell_call` and `shell_goal` needs a unique `id`. A call without one is not run and gets one error. A reused id is skipped silently: no command, no response. One call rendered twice on the page is run **once**, even when both copies are seen in the same scan, so it can never get two results. |
+| Goal | Commands are refused until the model sets a goal with `shell_goal`. While a goal is set, a goal check asks the model to finish, continue or clear it — but only once the model is genuinely idle: nothing streaming, the newest reply has stopped growing for 6 s, no command, approval, queued result or draft is in the way. Reminders back off **20 s → 30 s → 40 s …** (5 min cap) per goal, and a clearance anywhere in the transcript is honoured before any reminder. |
+| Stop | Once the core prompt is sent, the panel's button becomes a red **Stop**. It clears the goal immediately (approval denied, queued results dropped, the rest of a running batch not run) and stops shell work without touching the chat's own stop control. Until the daemon confirms the clear the button reads *Stopping…*; a daemon that is down is retried for 60 s. After a confirmed Stop the button returns to **Send Core Prompt**. |
 | Running panel | While a command runs, a card shows the command, cwd, id, timeout and a live elapsed time. |
 | Scan loop | Leading-edge debounced, so a continuously mutating page cannot starve it. |
-| History replay | On the signed-out Gemini chat, the whole conversation is sent with every message. Each `shellbridge message` is fenced, so a replayed turn is unwrapped before the next replay and the transcript grows linearly. The first prompt is kept and the newest turns win when a long chat is clipped. |
 | Environment | The first prompt gets an `<environment>` block: OS, arch, shell, workspace, user. Omitted when the daemon is unreachable. |
 | Status dot | Reports the **daemon**, not the toggle. Green = reachable, red = not, grey = OFF. |
 | Orphaned tabs | After reload or update, content scripts are re-injected into open provider tabs. A stale tab shows *Reload this page to reconnect*. |

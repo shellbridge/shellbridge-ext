@@ -9,12 +9,20 @@ const {
   formatShellResults,
   isPlaceholder,
   signatureOf,
+  uniqueCalls,
   environmentBlock,
   appendEnvironment,
   localDateKey,
   shouldCheckUpdate,
   updateCheckBlock,
   buildFirstPrompt,
+  goalReminderCooldown,
+  reminderCounter,
+  goalReminderDue,
+  llmSettled,
+  goalClearQualifies,
+  buildGoalCheck,
+  prunePrompted,
 } = require('../adapters/protocol.js');
 
 // --- batching ---------------------------------------------------------------
@@ -126,6 +134,56 @@ test('formatShellResults tolerates nothing to format', () => {
 test('the batch limits are 6 calls and 32K result characters', () => {
   assert.equal(CORE.BATCH_MAX_CALLS, 6);
   assert.equal(CORE.BATCH_MAX_RESULT_CHARS, 32768);
+});
+
+// --- one call judged twice ----------------------------------------------------
+
+// One call rendered twice reaches a scan as two pending calls: the executed set
+// is only written once a call has run, so both are in the same snapshot.
+const pendingCall = (over) => ({ kind: 'exec', id: '1', cmd: 'pwd', cwd: '.', signature: 'aaaa', ...over });
+
+test('uniqueCalls keeps one call per signature', () => {
+  const calls = uniqueCalls([pendingCall(), pendingCall()]);
+  assert.equal(calls.length, 1);
+});
+
+test('uniqueCalls keeps one goal clear per id, the case that sent two results', () => {
+  const clear = { kind: 'goal', id: '5', cmd: '', cwd: null, action: 'clear' };
+  // Two renders keyed differently, so the signatures do not match and only the
+  // id can tell they are one call.
+  const calls = uniqueCalls([{ ...clear, signature: 'bbbb' }, { ...clear, signature: 'cccc' }]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, 'clear');
+});
+
+test('uniqueCalls keeps an exec call and a goal that share an id', () => {
+  const calls = uniqueCalls([
+    { kind: 'exec', id: '3', cmd: 'ship the parser', cwd: '.', signature: 'dddd' },
+    { kind: 'goal', id: '3', cmd: 'ship the parser', cwd: null, action: 'set', signature: 'eeee' },
+  ]);
+  assert.deepEqual(calls.map((call) => call.kind), ['exec', 'goal']);
+});
+
+test('uniqueCalls keeps two calls that differ only by ordinal', () => {
+  // A batch may repeat a command, and each copy is a real call.
+  const calls = uniqueCalls([
+    { kind: 'exec', id: '1', cmd: 'pwd', cwd: '.', signature: 'ffff' },
+    { kind: 'exec', id: '2', cmd: 'pwd', cwd: '.', signature: '9999' },
+  ]);
+  assert.equal(calls.length, 2);
+});
+
+test('uniqueCalls keeps calls without an id, judging them by signature alone', () => {
+  const calls = uniqueCalls([
+    { kind: 'exec', id: null, cmd: 'pwd', cwd: '.', signature: '1111' },
+    { kind: 'exec', id: null, cmd: 'ls', cwd: '.', signature: '2222' },
+  ]);
+  assert.equal(calls.length, 2);
+});
+
+test('uniqueCalls tolerates nothing to filter', () => {
+  assert.deepEqual(uniqueCalls([]), []);
+  assert.deepEqual(uniqueCalls(undefined), []);
 });
 
 
@@ -537,9 +595,196 @@ test('retryDelivery decides from the transcript and never duplicates a result', 
 });
 
 test('buildGoalCheck names the goal and asks for a finish or a clear', () => {
-  const text = CORE.buildGoalCheck('ship the parser');
+  const text = buildGoalCheck('ship the parser');
   assert.match(text, /ship the parser/);
   assert.match(text, /action="clear"/);
+});
+
+// --- goal reminders ---------------------------------------------------------
+
+test('goalReminderCooldown steps out from 20 s and caps at 5 min', () => {
+  assert.equal(goalReminderCooldown(0), 20000);
+  assert.equal(goalReminderCooldown(1), 30000);
+  assert.equal(goalReminderCooldown(2), 40000);
+  assert.equal(goalReminderCooldown(28), 300000);
+  assert.equal(goalReminderCooldown(100), 300000);
+  // Junk never crashes the panel's timer.
+  assert.equal(goalReminderCooldown(undefined), 20000);
+  assert.equal(goalReminderCooldown(-3), 20000);
+  assert.equal(goalReminderCooldown('nope'), 20000);
+});
+
+test('reminderCounter keeps the count for the same goal and restarts for a new one', () => {
+  const first = reminderCounter(undefined, 'ship the parser');
+  assert.deepEqual(first, { goalText: 'ship the parser', count: 0 });
+  // The same text keeps its count, so re-emitting an identical set cannot reset the backoff.
+  assert.deepEqual(reminderCounter({ goalText: 'ship the parser', count: 3 }, 'ship the parser'), {
+    goalText: 'ship the parser',
+    count: 3,
+  });
+  // A different goal restarts it.
+  assert.deepEqual(reminderCounter({ goalText: 'ship the parser', count: 3 }, 'fix the tests'), {
+    goalText: 'fix the tests',
+    count: 0,
+  });
+  // A corrupt state restarts it rather than trusting a bad count.
+  assert.deepEqual(reminderCounter({ goalText: 'ship the parser', count: -1 }, 'ship the parser'), {
+    goalText: 'ship the parser',
+    count: 0,
+  });
+  assert.deepEqual(reminderCounter('junk', 'ship the parser'), { goalText: 'ship the parser', count: 0 });
+});
+
+test('goalReminderDue waits for the cooldown and for nothing else to be busy', () => {
+  const idle = {
+    now: 30000, lastActivityAt: 0, cooldownMs: 20000, enabled: true, goalPending: false,
+    streaming: false, inFlight: false, awaitingApproval: false, llmBusy: false,
+    pendingWork: false, composing: false, hidden: false,
+  };
+  assert.equal(goalReminderDue(idle), true);
+  assert.equal(goalReminderDue({ ...idle, now: 19999 }), false);
+  // The boundary is inclusive.
+  assert.equal(goalReminderDue({ ...idle, now: 20000 }), true);
+  for (const busy of [
+    { enabled: false }, { goalPending: true }, { streaming: true }, { inFlight: true },
+    { awaitingApproval: true }, { llmBusy: true }, { pendingWork: true }, { composing: true }, { hidden: true },
+  ]) {
+    assert.equal(goalReminderDue({ ...idle, ...busy }), false, JSON.stringify(busy));
+  }
+});
+
+// The original delegate keeps its own callers and fixture working.
+test('goalCheckDue delegates to goalReminderDue', () => {
+  const idle = { now: 30000, lastActivityAt: 0, idleMs: 20000, enabled: true, goalPending: false };
+  assert.equal(CORE.goalCheckDue(idle), true);
+  assert.equal(CORE.goalCheckDue({ ...idle, now: 19999 }), false);
+});
+
+test('llmSettled opens a settle window and resets it on growth', () => {
+  // The first sample has nothing to compare against, so it is never settled.
+  const first = llmSettled({ prev: null, count: 3, key: 'a', length: 100, now: 1000, settleMs: 6000, minGrowth: 12 });
+  assert.equal(first.settled, false);
+  assert.deepEqual(first.sample, { count: 3, key: 'a', length: 100, at: 1000 });
+
+  // Growth past the threshold restarts the window.
+  const grew = llmSettled({ prev: first.sample, count: 3, key: 'a', length: 112, now: 2000, settleMs: 6000, minGrowth: 12 });
+  assert.equal(grew.settled, false);
+  assert.equal(grew.sample.at, 2000);
+
+  // Sub-threshold churn (a ticking timer) keeps the same window.
+  const churn = llmSettled({ prev: grew.sample, count: 3, key: 'a', length: 120, now: 3000, settleMs: 6000, minGrowth: 12 });
+  assert.equal(churn.settled, false);
+  assert.equal(churn.sample.at, 2000);
+
+  // Settled exactly at the window's end.
+  assert.equal(llmSettled({ prev: churn.sample, count: 3, key: 'a', length: 120, now: 7999, settleMs: 6000, minGrowth: 12 }).settled, false);
+  assert.equal(llmSettled({ prev: churn.sample, count: 3, key: 'a', length: 120, now: 8000, settleMs: 6000, minGrowth: 12 }).settled, true);
+});
+
+test('llmSettled treats a new or shorter reply as not settled', () => {
+  const prev = { count: 3, key: 'a', length: 120, at: 1000 };
+  const opts = { prev, now: 9000, settleMs: 100, minGrowth: 12 };
+  assert.equal(llmSettled({ ...opts, count: 4, key: 'b', length: 120 }).settled, false);
+  assert.equal(llmSettled({ ...opts, count: 3, key: 'b', length: 120 }).settled, false);
+  assert.equal(llmSettled({ ...opts, count: 3, key: 'a', length: 60 }).settled, false);
+});
+
+// --- whole-transcript clearance ---------------------------------------------
+
+const goalCall = (action, text, id = null, extra = {}) => ({
+  kind: 'goal', action, cmd: text, id, signature: extra.signature ?? `${action}:${text}`, executed: false,
+});
+const execCall = (text, extra = {}) => ({
+  kind: 'exec', action: null, cmd: text, id: extra.id ?? null, signature: extra.signature ?? `exec:${text}`,
+});
+
+test('goalClearQualifies finds a clear that follows the origin set', () => {
+  const set = goalCall('set', 'ship it', '1');
+  const clear = goalCall('clear', '', '2');
+  assert.deepEqual(goalClearQualifies({ calls: [set, clear], origin: set }), { clear });
+});
+
+test('goalClearQualifies ignores a clear that came before the origin set', () => {
+  const clear = goalCall('clear', '', '0');
+  const set = goalCall('set', 'ship it', '1');
+  // The origin set is the only set, so the earlier clear is not after it.
+  assert.deepEqual(goalClearQualifies({ calls: [clear, set], origin: set }), { clear: null });
+});
+
+test('goalClearQualifies falls back to the last set in the DOM without an origin', () => {
+  const oldSet = goalCall('set', 'first task', '1');
+  const oldClear = goalCall('clear', '', '2');
+  const newSet = goalCall('set', 'second task', '3');
+  const newClear = goalCall('clear', '', '4');
+  assert.deepEqual(goalClearQualifies({ calls: [oldSet, oldClear, newSet, newClear], origin: null }), { clear: newClear });
+  // A set with no clear after it qualifies nothing.
+  assert.deepEqual(goalClearQualifies({ calls: [oldSet, oldClear, newSet], origin: null }), { clear: null });
+});
+
+// A newer set means another instance has claimed the goal since: this one's
+// saved origin is stale and its clear must not be answered as its own.
+test('goalClearQualifies reports an origin its own set no longer follows', () => {
+  const mine = goalCall('set', 'first task', '1');
+  const clear = goalCall('clear', '', '2');
+  const theirs = goalCall('set', 'second task', '3');
+  assert.deepEqual(goalClearQualifies({ calls: [mine, clear, theirs], origin: mine }), { notMine: true, origin: theirs });
+});
+
+test('goalClearQualifies returns nothing when no set is in the transcript', () => {
+  assert.deepEqual(goalClearQualifies({ calls: [goalCall('clear', '', '1')], origin: null }), { clear: null });
+  assert.deepEqual(goalClearQualifies({ calls: [], origin: null }), { clear: null });
+  assert.deepEqual(goalClearQualifies({ calls: undefined, origin: null }), { clear: null });
+});
+
+test('goalClearQualifies ignores exec calls between the set and the clear', () => {
+  const set = goalCall('set', 'ship it', '1');
+  const clear = goalCall('clear', '', '4');
+  const calls = [set, execCall('pwd'), execCall('ls'), clear];
+  assert.deepEqual(goalClearQualifies({ calls, origin: set }), { clear });
+});
+
+test('goalClearQualifies matches an origin by signature or goal text when its id is gone', () => {
+  const set = goalCall('set', 'ship it', null, { signature: 'sig-set' });
+  const clear = goalCall('clear', '', '9');
+  assert.deepEqual(goalClearQualifies({ calls: [set, clear], origin: { id: null, signature: 'sig-set', goalText: 'ship it' } }), { clear });
+  const byText = goalCall('set', 'ship it', null, { signature: 'other' });
+  assert.deepEqual(goalClearQualifies({ calls: [byText, clear], origin: { id: null, signature: 'missing', goalText: 'ship it' } }), { clear });
+});
+
+// --- the reinforced reminder ------------------------------------------------
+
+test('buildGoalCheck lists the three options with a runnable example', () => {
+  const text = buildGoalCheck('ship the parser');
+  assert.match(text, /ship the parser/);
+  assert.match(text, /action="clear"/);
+  assert.match(text, /continue the task with a new <shell_call>/);
+  assert.match(text, /launch system commands/);
+  // The example body must be a real command: `command here` is a placeholder.
+  assert.match(text, /<shell_call id="12" cwd="\." timeout="120">pwd<\/shell_call>/);
+  assert.doesNotMatch(text, /command here/);
+});
+
+// --- persisted prompted map -------------------------------------------------
+
+test('prunePrompted drops stale entries and caps the map', () => {
+  const now = 10_000_000_000;
+  const fresh = { at: now - 1000 };
+  const stale = { at: now - 31 * 24 * 60 * 60 * 1000 };
+  const pruned = prunePrompted({ a: fresh, b: stale }, now);
+  assert.deepEqual(Object.keys(pruned), ['a']);
+  assert.deepEqual(pruned.a, fresh);
+
+  // Past the cap the newest survive.
+  const many = {};
+  for (let i = 0; i < 60; i += 1) many[`c${i}`] = { at: now - i * 1000 };
+  const capped = prunePrompted(many, now, undefined, 5);
+  assert.equal(Object.keys(capped).length, 5);
+  assert.ok('c0' in capped && 'c4' in capped && !('c5' in capped));
+
+  // Junk yields an empty map.
+  assert.deepEqual(prunePrompted(null, now), {});
+  assert.deepEqual(prunePrompted([1, 2], now), {});
+  assert.deepEqual(prunePrompted({ bad: 'nope', ok: { at: now } }, now), { ok: { at: now } });
 });
 
 test('the default core prompt documents ids, timeout and the goal tool', () => {

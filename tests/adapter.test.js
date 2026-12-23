@@ -188,12 +188,12 @@ function claudePage(turns) {
   };
 }
 
-// claude.ai keeps the conversation on its side, so nothing may be replayed — but
-// the page can still say whether a result became a user turn. That is what the
-// retry path needs: a first message moves the chat from /new to /chat/<uuid>, so
-// the conversation id changes exactly when the confirmation is needed, and
-// "unknown" would give up on a send that actually landed.
-test('claude confirms a landed result from the transcript without replaying', () => {
+// claude.ai keeps the conversation on its side, so every message is sent as
+// typed — but the page can still say whether a result became a user turn. That
+// is what the retry path needs: a first message moves the chat from /new to
+// /chat/<uuid>, so the conversation id changes exactly when the confirmation is
+// needed, and "unknown" would give up on a send that actually landed.
+test('claude confirms a landed result from the transcript', () => {
   const sent = '<shell_result id="1" exit_code="0">/home/me</shell_result>';
   const { adapter } = loadForDocument(
     'claude',
@@ -207,13 +207,9 @@ test('claude confirms a landed result from the transcript without replaying', ()
   // The turn's own extras (a timestamp) never have to match: only the message
   // node inside the turn is read.
   assert.equal(adapter.hasUserTurn('2 minutes ago'), false);
-
-  // Replay stays off: only hasUserTurn reads these selectors.
-  assert.equal(adapter.buildPrompt('next'), 'next');
-  assert.equal(JSON.parse(JSON.stringify(adapter.getTranscript())).length, 0);
 });
 
-// A provider that declares neither set of turn selectors cannot tell either way.
+// A provider that declares no user turn selector cannot tell either way.
 test('hasUserTurn stays unknown for a provider with no turn selectors', () => {
   for (const provider of ['chatgpt', 'deepseek', 'copilot']) {
     const { adapter } = loadForDocument(provider, documentFor({}));
@@ -541,14 +537,21 @@ test('only chatgpt falls back to code blocks; new chats are tab-scoped', () => {
   }
   assert.equal(loadConfig('chatgpt').sessionScopedRoot, true);
   assert.equal(loadConfig('copilot').sessionScopedRoot, true);
+  // Gemini's fresh signed-in chat lives at /app and moves to /app/<id> on the
+  // first send, so the whole /app subtree is one tab session — a prefix, not a
+  // single path, because scoping only "/app" would change the id on that move.
+  assert.deepEqual(Array.from(loadConfig('gemini').sessionScopedPaths), ['']);
+  assert.deepEqual(Array.from(loadConfig('gemini').sessionScopedPrefixes), ['/app']);
   // claude.ai gets its own path once the first message creates the chat, so the
   // id taken from that path is the real conversation. The fresh-path window is
   // left unscoped until it is confirmed against the live app; if it turns out to
   // outlast the send, claude.js switches to the copilot pattern
   // (sessionScopedRoot plus sessionScopedPaths ['', '/new']).
-  for (const provider of ['gemini', 'claude', 'deepseek']) {
+  for (const provider of ['claude', 'deepseek']) {
     assert.equal(loadConfig(provider).sessionScopedRoot, undefined, `${provider}.sessionScopedRoot`);
   }
+  assert.equal(loadConfig('copilot').sessionScopedPrefixes, undefined, 'copilot.sessionScopedPrefixes');
+  assert.equal(loadConfig('chatgpt').sessionScopedPrefixes, undefined, 'chatgpt.sessionScopedPrefixes');
 });
 
 // The copilot.com composer is a Lexical editor inside
@@ -924,7 +927,9 @@ class EditableElement {
 // whose handler performs the insert to the code that writes it, and
 // `onInsertText` models a build whose editing command does the same; recording
 // both is how a test proves which path wrote the draft, and how many times.
-function editableDom(editor, { handlers = {}, onInsertText = null } = {}) {
+// `editorSelector` is the fragment the provider's editor selector carries, so
+// the same shim serves any contenteditable provider.
+function editableDom(editor, { handlers = {}, onInsertText = null, editorSelector = 'data-lexical-editor' } = {}) {
   const commands = [];
   const created = [];
   editor.on(handlers);
@@ -954,7 +959,7 @@ function editableDom(editor, { handlers = {}, onInsertText = null } = {}) {
   };
   const document = {
     querySelectorAll: (selector) =>
-      selector.includes('data-lexical-editor') ? [editor] : [],
+      selector.includes(editorSelector) ? [editor] : [],
     createRange: () => ({ selectNodeContents() {}, collapse() {} }),
     createElement: (tag) => {
       created.push(tag);
@@ -1116,7 +1121,7 @@ test('a doubled composer is reduced to one copy before sending', async () => {
         const payload = event.clipboardData.getData('text/plain');
         if (!doubled) {
           doubled = true;
-          // The first write lands twice (a model replay over the DOM).
+          // The first write lands twice (a model re-render over the DOM).
           const lines = payload.split('\n').map((line) => ({ text: line }));
           editor.nodes = lines.concat(lines);
           return;
@@ -1141,7 +1146,7 @@ test('a doubled composer is reduced to one copy before sending', async () => {
   assert.equal(editor.lastText, COPIED_RESULT);
 });
 
-// A framework can render a healthy single copy and then replay its model over
+// A framework can render a healthy single copy and then re-render its model over
 // the DOM a beat later. Checking only that one copy was visible when the insert
 // resolved would let that second copy reach the model, so the count must hold.
 test('a copy that doubles after landing is caught before sending', async () => {
@@ -1151,7 +1156,7 @@ test('a copy that doubles after landing is caught before sending', async () => {
       paste: (event) => {
         const payload = event.clipboardData.getData('text/plain');
         editor.write(payload);
-        // The model replay lands 100ms later, well inside the stable window.
+        // The model re-render lands 100ms later, well inside the stable window.
         setTimeout(() => {
           if (copies(editor) === 1) {
             editor.nodes = editor.nodes.concat(payload.split('\n').map((line) => ({ text: line })));
@@ -1160,7 +1165,7 @@ test('a copy that doubles after landing is caught before sending', async () => {
       },
     },
   });
-  // The recovery channel can only write once; the replay is what doubles it, so
+  // The recovery channel can only write once; the re-render is what doubles it, so
   // it must be detected and the composer emptied rather than sent doubled.
   dom.sandbox.document.execCommand = (command, _ui, value) => {
     dom.commands.push(command);
@@ -1448,7 +1453,7 @@ test('Enter submits a composer whose send control cannot be found', async () => 
   assert.deepEqual(entered.filter((type) => type !== 'input'), ['keydown', 'keypress', 'keyup']);
 });
 
-// A composer that empties only after the 1.5 s floor is a large replay, not a
+// A composer that empties only after the 1.5 s floor is a large paste, not a
 // failure: the confirmation window scales with the payload so a paste of tens
 // of kilobytes is not reported as unsent.
 test('a large paste is given a longer confirmation window than a small result', async () => {
@@ -1464,7 +1469,7 @@ test('a large paste is given a longer confirmation window than a small result', 
     },
   };
   // The draft is consumed 2.5 s after the click: longer than the 1.5 s floor,
-  // short of the ~4 s window a 24 KB replay earns.
+  // short of the ~4 s window a 24 KB paste earns.
   Object.defineProperty(editor, 'value', {
     configurable: true,
     get() {
@@ -1685,22 +1690,29 @@ test('hasUserTurn reports whether the message is already a user turn', () => {
   assert.equal(adapter.hasUserTurn('set  the goal\nand run it'), true);
   assert.equal(adapter.hasUserTurn('<shell_result id="9">never sent</shell_result>'), false);
 
-  // A sent result carries the replay fence; the page shows the message without
-  // it, so the lookup must unwrap the fence before comparing — or a landed
-  // result reads as absent and is sent a second time.
-  const fenced = adapter.buildPrompt('the result body');
-  assert.match(fenced, /\[shellbridge message\]/);
+  // The sent result itself is read back from the page as it was pasted, so a
+  // landed result cannot look absent and be sent a second time.
   const landed = loadForDocument(
     'gemini',
     geminiPage({
       turns: [geminiTurn('user-query', 'the result body', { textSelector: 'user-query-content' })],
     }),
   );
-  assert.equal(landed.adapter.hasUserTurn(fenced), true);
+  assert.equal(landed.adapter.hasUserTurn('the result body'), true);
 
   // A provider that declares no user turns cannot tell either way.
   const chatgpt = loadForDocument('chatgpt', documentFor({}));
   assert.equal(chatgpt.adapter.hasUserTurn('anything'), null);
+});
+
+// Gemini confirms a delivery the same way Claude does: the page declares its
+// user turns so the retry path can read them. Without these keys hasUserTurn
+// would return null on Gemini, and a first message — which moves a fresh chat
+// from /app to /app/<id> — could be sent twice.
+test('gemini declares the signed-in user turn selectors', () => {
+  const config = loadConfig('gemini');
+  assert.equal(config.userTurnSelector, 'user-query');
+  assert.equal(config.userTurnTextSelector, 'user-query-content, .query-text');
 });
 
 // The live deepseek composer ships as `<textarea name="search"
@@ -1961,6 +1973,34 @@ test('a goal quoting the placeholder body is not a call', () => {
   assert.equal(calls.length, 0);
 });
 
+// The bug a user hit: one clear rendered as two copies in two turns reached a
+// scan together — the executed set is only written once a call has run — and the
+// model was sent two "Goal cleared" results for the one call it made. Two
+// visible copies stay two adapter candidates, so the collapse happens where a
+// batch is assembled, and the id is what proves they are the same call.
+test('one goal rendered in two turns is one call to run, not two', () => {
+  const CLEAR = '<shell_goal id="5" action="clear"></shell_goal>';
+  const { adapter, sandbox } = loadForDocument('copilot', documentFor({}));
+
+  // The scan's own shape: each turn's calls, keyed and ordinated as content.js
+  // does, so two turns produce two different signatures for one call.
+  const pending = [];
+  for (const [index, key] of [['0', 'turn-a'], ['1', 'turn-b']]) {
+    const calls = adapter.findShellCalls(copilotResponse(callNode(CLEAR)));
+    calls.forEach((call, ordinal) => {
+      pending.push({
+        ...call,
+        signature: sandbox.ShellBridgeProtocol.signatureOf('conv', key, ordinal, call.cmd, call.cwd),
+      });
+    });
+  }
+  assert.equal(pending.length, 2, 'both copies are candidates before the batch is assembled');
+
+  const calls = sandbox.ShellBridgeProtocol.uniqueCalls(pending);
+  assert.equal(calls.length, 1);
+  assert.deepEqual({ kind: calls[0].kind, id: calls[0].id, action: calls[0].action }, { kind: 'goal', id: '5', action: 'clear' });
+});
+
 // --- batched calls ------------------------------------------------------------
 
 // A block with several calls is one code block, so every call of it is a
@@ -2014,10 +2054,8 @@ test('a batch quoted twice by a hidden copy and its visible block is four calls,
   assert.equal(calls[1].node, visible);
 });
 
-// The signed-out Gemini chat forwards only the newest message to the model, so
-// the adapter replays the conversation. Turns are <user-query> and
-// <model-response>; the user turn's text sits in <user-query-content>, the
-// reply's in <message-content>.
+// A Gemini turn is <user-query> or <model-response>; the user turn's text sits
+// in <user-query-content>, the reply's in <message-content>.
 function geminiTurn(tag, text, { textSelector = 'message-content' } = {}) {
   const content = { textContent: text };
   const turn = {
@@ -2026,105 +2064,87 @@ function geminiTurn(tag, text, { textSelector = 'message-content' } = {}) {
     matches: (selector) => selector === tag,
     getBoundingClientRect: () => ({ width: 600, height: 80 }),
     contains: (node) => node === turn || node === content,
-    // The adapter declares its text selectors as lists ("message-content,
-    // .markdown"), so the fake matches on membership rather than equality.
+    // The adapter declares its text selectors as lists ("user-query-content,
+    // .query-text"), so the fake matches on membership rather than equality.
     querySelector: (selector) => (selector.split(',').map((part) => part.trim()).includes(textSelector) ? content : null),
     querySelectorAll: () => [],
   };
   return turn;
 }
 
-// A page with a signed-in entry point (so replay is on) and the given turns.
-function geminiPage({ turns = [], signedOut = true } = {}) {
-  const signIn = { aria: 'Sign in', isConnected: true, getBoundingClientRect: () => ({ width: 40, height: 20 }) };
+// The signed-in Gemini chat, showing the given turns.
+function geminiPage({ turns = [] } = {}) {
   return {
     querySelectorAll(selector) {
-      if (selector === 'user-query, model-response') return turns;
+      if (selector === 'user-query') return turns.filter((turn) => turn.matches('user-query'));
       return [];
     },
-    querySelector(selector) {
-      if (selector.includes('Sign in')) return signedOut ? signIn : null;
-      return null;
-    },
+    querySelector: () => null,
   };
 }
 
-test('the gemini adapter replays the transcript on the signed-out chat', () => {
-  const turns = [
-    geminiTurn('user-query', 'set the goal and run it', { textSelector: 'user-query-content' }),
-    geminiTurn('model-response', '<shell_call id="1" cwd=".">pwd</shell_call>'),
-    geminiTurn('user-query', '<shell_result id="1" exit_code="0">/home/me</shell_result>', {
-      textSelector: 'user-query-content',
-    }),
-  ];
-  const { adapter } = loadForDocument('gemini', geminiPage({ turns }));
-
-  const transcript = JSON.parse(JSON.stringify(adapter.getTranscript()));
-  assert.deepEqual(transcript, [
-    { role: 'user', text: 'set the goal and run it' },
-    { role: 'assistant', text: '<shell_call id="1" cwd=".">pwd</shell_call>' },
-    { role: 'user', text: '<shell_result id="1" exit_code="0">/home/me</shell_result>' },
-  ]);
-
-  const prompt = adapter.buildPrompt('<shell_result id="2" exit_code="0">next</shell_result>');
-  assert.match(prompt, /\[shellbridge history\]/);
-  assert.match(prompt, /set the goal and run it/);
-  assert.match(prompt, /\[shellbridge message\]\n<shell_result id="2" exit_code="0">next<\/shell_result>/);
-});
-
-// The signed-in chat keeps the conversation itself; replaying to it would feed
-// every earlier turn back to the model as a duplicate.
-test('the gemini adapter does not replay while signed in', () => {
-  const turns = [geminiTurn('user-query', 'earlier', { textSelector: 'user-query-content' })];
-  const { adapter } = loadForDocument('gemini', geminiPage({ turns, signedOut: false }));
-
-  assert.deepEqual(JSON.parse(JSON.stringify(adapter.getTranscript())), []);
-  assert.equal(adapter.buildPrompt('hello'), 'hello');
-});
-
-// A user turn the extension itself sent carries the fence of that request; it
-// must be unwrapped, or every replay would nest the previous one.
-test('a replayed user turn is unwrapped before the next replay', () => {
-  const sent = [
-    '[shellbridge history]',
-    '[user]',
-    'first',
-    '[/user]',
-    '[/shellbridge history]',
-    '',
-    '[shellbridge message]',
-    '<shell_result id="1" exit_code="0">ok</shell_result>',
-    '[/shellbridge message]',
-  ].join('\n');
-  const turns = [geminiTurn('user-query', sent, { textSelector: 'user-query-content' })];
-  const { adapter } = loadForDocument('gemini', geminiPage({ turns }));
-
-  const transcript = JSON.parse(JSON.stringify(adapter.getTranscript()));
-  assert.deepEqual(transcript, [{ role: 'user', text: '<shell_result id="1" exit_code="0">ok</shell_result>' }]);
-
-  const prompt = adapter.buildPrompt('next');
-  assert.equal(prompt.match(/\[shellbridge history\]/g).length, 1);
-});
-
-// Only Gemini replays: the providers whose backend keeps the conversation must
-// receive the message exactly as before.
-test('only gemini opts into history replay', () => {
-  assert.ok(loadConfig('gemini').replayTurnSelector);
-  assert.equal(loadConfig('gemini').replayWhenSelector.includes('Sign in'), true);
-  for (const provider of ['chatgpt', 'claude', 'deepseek', 'copilot']) {
-    assert.equal(loadConfig(provider).replayTurnSelector, undefined, provider);
-    const { adapter } = loadForDocument(provider, documentFor({}));
-    assert.equal(adapter.buildPrompt('text'), 'text', provider);
+// Every provider keeps its own conversation now, so no adapter declares the
+// keys of the removed history-replay path, and no module exports its helpers.
+test('no adapter declares a replay key', () => {
+  for (const provider of ADAPTERS) {
+    const config = loadConfig(provider);
+    for (const key of Object.keys(config)) {
+      assert.ok(!key.startsWith('replay'), `${provider}.${key}`);
+    }
   }
+  const { adapter } = loadForDocument('gemini', geminiPage({}));
+  assert.equal(typeof adapter.buildPrompt, 'undefined');
+  assert.equal(typeof adapter.getTranscript, 'undefined');
 });
 
-// A replayed conversation is tens of kilobytes and a framework paints it later
-// than a one-line result. The insert must still report success instead of
-// abandoning the paste and falling through to a second write channel.
-test('a large replayed prompt that paints late is written once and accepted', async () => {
+// A fresh signed-in Gemini chat lives at /app and moves to /app/<id> on the
+// first send — the id segment appears after the page is loaded. Every path in
+// that window must resolve to the same conversation id in the tab, or the goal
+// is orphaned and a delivered result reads as "Conversation changed" exactly
+// when confirmation is needed.
+test('gemini keeps one conversation id across /app and /app/<id>', () => {
+  const makeStorage = () => {
+    const map = new Map();
+    return {
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => map.set(key, String(value)),
+    };
+  };
+  const sessionStorage = makeStorage();
+  const load = (pathname) => loadAdapterInSandbox('gemini', {
+    location: { origin: 'https://gemini.google.com', pathname },
+    sessionStorage,
+  }).adapter;
+
+  const fresh = load('/app').getConversationId();
+  assert.match(fresh, /#session=[a-z0-9]+$/);
+  // The same tab renders its nonce again after the URL moves, before and after
+  // the id segment exists.
+  const nonce = fresh.split('#session=')[1];
+  assert.equal(load('/app/abc123').getConversationId(), `https://gemini.google.com/app/abc123#session=${nonce}`);
+  assert.equal(load('/app').getConversationId(), `https://gemini.google.com/app#session=${nonce}`);
+  // Another tab starts its own chat and gets its own nonce.
+  const otherTab = loadAdapterInSandbox('gemini', {
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    sessionStorage: makeStorage(),
+  }).adapter;
+  assert.notEqual(otherTab.getConversationId().split('#session=')[1], nonce);
+  // A sibling path that only shares the characters is not part of the chat.
+  const elsewhere = loadAdapterInSandbox('gemini', {
+    location: { origin: 'https://gemini.google.com', pathname: '/apples' },
+    sessionStorage,
+  }).adapter;
+  assert.equal(elsewhere.getConversationId(), 'https://gemini.google.com/apples');
+});
+
+// A large paste is painted later than a one-line result. The insert must still
+// report success instead of abandoning the write and trying a second channel.
+test('a large paste that paints late is written once and accepted', async () => {
   const editor = new EditableElement();
   const writes = [];
   const dom = editableDom(editor, {
+    // Gemini's composer is the Quill node of <rich-textarea>.
+    editorSelector: 'ql-editor',
     handlers: {
       paste: (event) => {
         const payload = event.clipboardData.getData('text/plain');
@@ -2134,36 +2154,147 @@ test('a large replayed prompt that paints late is written once and accepted', as
       },
     },
   });
+  const { adapter } = loadAdapterInSandbox('gemini', dom.sandbox);
 
-  const turns = Array.from({ length: 40 }, (_, index) => ({
-    role: index % 2 ? 'assistant' : 'user',
-    text: `<shell_result id="${index}" exit_code="0">${'x'.repeat(400)}</shell_result>`,
-  }));
-  const { adapter, sandbox } = loadAdapterInSandbox('gemini', dom.sandbox);
-  // The page is the signed-out chat: the sign-in entry point is present, and
-  // the turn query returns the transcript in place of the editor query.
-  sandbox.document.querySelector = (selector) =>
-    selector.includes('Sign in') ? { isConnected: true, getBoundingClientRect: () => ({ width: 40, height: 20 }) } : null;
-  const turnsQuery = sandbox.document.querySelectorAll;
-  sandbox.document.querySelectorAll = (selector) =>
-    selector === 'user-query, model-response'
-      ? turns.map((turn) => ({
-          isConnected: true,
-          matches: (name) => name === (turn.role === 'user' ? 'user-query' : 'model-response'),
-          getBoundingClientRect: () => ({ width: 600, height: 80 }),
-          contains: () => false,
-          querySelector: () => ({ textContent: turn.text }),
-          querySelectorAll: () => [],
-        }))
-      : selector.includes('ql-editor')
-        ? [editor]
-        : turnsQuery(selector);
-
-  const prompt = adapter.buildPrompt('next');
-  assert.ok(prompt.length > 15000);
-  const written = await adapter.insertDraft(prompt);
+  const payload = `<shell_result id="1" exit_code="0">${'x'.repeat(20000)}</shell_result>`;
+  const written = await adapter.insertDraft(payload);
 
   assert.equal(written, true);
   assert.equal(writes.length, 1);
-  assert.equal(editor.lastText, prompt);
+  assert.equal(editor.lastText, payload);
+});
+
+// --- the goal loop's DOM primitives ------------------------------------------
+
+// One assistant turn with a key, as Claude stamps data-turn-key on the turn.
+function keyedTurn(text, key) {
+  return {
+    textContent: text,
+    isConnected: true,
+    contains: () => false,
+    getAttribute: (name) => (name === 'data-turn-key' ? key : null),
+    getBoundingClientRect: () => ({ width: 600, height: 80 }),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+}
+
+function claudeAssistantPage(turns) {
+  return {
+    querySelectorAll: (selector) =>
+      selector.includes('data-testid="assistant-message"') || selector.includes('data-cds="AssistantMessage"')
+        ? turns
+        : [],
+  };
+}
+
+test('newestResponseSample reports the last turn count, key and length', () => {
+  const { adapter } = loadForDocument(
+    'claude',
+    claudeAssistantPage([keyedTurn('first', 't1'), keyedTurn('second reply', 't2')]),
+  );
+  // Plain fields, not a cross-realm object, so the comparison is field by field.
+  const sample = adapter.newestResponseSample();
+  assert.equal(sample.count, 2);
+  assert.equal(sample.key, 't2');
+  assert.equal(sample.length, 12);
+});
+
+test('newestResponseSample is null with no reply and keys on data-turn-key', () => {
+  const empty = loadForDocument('claude', claudeAssistantPage([])).adapter;
+  assert.equal(empty.newestResponseSample(), null);
+
+  const { adapter } = loadForDocument('claude', claudeAssistantPage([keyedTurn('only', 'abc-hub-reply')]));
+  assert.equal(adapter.newestResponseSample().key, 'abc-hub-reply');
+});
+
+test('draftText reads a textarea value and a contenteditable text', () => {
+  const textarea = new TextAreaElement();
+  textarea.value = 'half a message';
+  const withTextarea = loadAdapterInSandbox('deepseek', {
+    document: { querySelectorAll: (selector) => (selector.includes('textarea') ? [textarea] : []) },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+  }).adapter;
+  assert.equal(withTextarea.draftText(), 'half a message');
+
+  const editable = new EditableElement();
+  editable.write('a draft');
+  const withEditable = loadAdapterInSandbox('copilot', {
+    document: { querySelectorAll: (selector) => (selector.includes('lexical') ? [editable] : []) },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+  }).adapter;
+  assert.equal(withEditable.draftText(), 'a draft');
+});
+
+test('draftText is empty when the page has no editor', () => {
+  const { adapter } = loadForDocument('claude', documentFor({}));
+  assert.equal(adapter.draftText(), '');
+});
+
+// DeepSeek declares both the send control and the stop state on the same
+// div[role="button"].ds-button--primary, which is exactly the swap composerReady
+// must notice. `editor` is the live textarea, `control` the primary control.
+function declaredControlDocument(editor, control) {
+  const STOP = 'ds-button--primary:has(svg rect)';
+  const SEND = 'div[role="button"].ds-button--primary';
+  return {
+    querySelectorAll: (selector) => {
+      if (selector === STOP) return control.stop ? [control] : [];
+      if (selector === SEND) return [control];
+      if (selector.includes('textarea')) return [editor];
+      return [];
+    },
+  };
+}
+
+test('composerReady is false when the only control is acting as stop', () => {
+  const editor = new TextAreaElement();
+  Object.defineProperty(editor, 'parentElement', { get: () => null, configurable: true });
+  const control = {
+    stop: true,
+    disabled: false,
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    matches: (selector) => selector === 'div[role="button"].ds-button--primary:has(svg rect)',
+  };
+  const { adapter } = loadForDocument('deepseek', declaredControlDocument(editor, control), {
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+  });
+  assert.equal(adapter.composerReady(), false);
+});
+
+test('composerReady is true for an enabled send control and false when it is disabled', () => {
+  const editor = new TextAreaElement();
+  Object.defineProperty(editor, 'parentElement', { get: () => null, configurable: true });
+  let disabled = false;
+  const control = {
+    stop: false,
+    get disabled() {
+      return disabled;
+    },
+    isConnected: true,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    // The exact send selector only: the stop selector is a `:has(svg rect)`
+    // variant of it, and a prefix match would report this idle control as stop.
+    matches: (selector) => selector === 'div[role="button"].ds-button--primary',
+  };
+  const { adapter } = loadForDocument('deepseek', declaredControlDocument(editor, control), {
+    HTMLTextAreaElement: TextAreaElement,
+    HTMLInputElement: InputElement,
+  });
+  assert.equal(adapter.composerReady(), true);
+  disabled = true;
+  assert.equal(adapter.composerReady(), false);
+});
+
+test('composerReady is null with no editor', () => {
+  const { adapter } = loadForDocument('claude', documentFor({}));
+  assert.equal(adapter.composerReady(), null);
 });
