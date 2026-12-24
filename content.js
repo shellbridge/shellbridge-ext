@@ -7,7 +7,7 @@
   const adapter = window.ShellBridgeAdapter;
   // Failures are logged to this page's console, prefixed [ShellBridge:content]. A page where the
   // logger itself failed to load still runs, just without the lines.
-  const log = window.ShellBridgeLog ?? { error() {} };
+  const log = window.ShellBridgeLog ?? { error() {}, warn() {} };
   if (!protocol || !adapter) {
     // protocol.js / base.js / the provider file must load first.
     log.error('content', 'protocol.js, base.js or the provider adapter did not load; the content script is inert');
@@ -315,7 +315,7 @@
   // honest final state when re-injection cannot happen.
   function markDead() {
     if (dead) return;
-    log.error('content', 'The extension context is gone (extension reloaded, updated or disabled); this page is orphaned until it is reloaded');
+    log.warn('content', 'The extension context is gone (extension reloaded, updated or disabled); this page is orphaned until it is reloaded');
     dead = true;
     releaseWork();
     if (myHost.isConnected) showNotice();
@@ -335,11 +335,28 @@
     return /Extension context invalidated|message port closed/i.test(detail);
   }
 
+  // A failure is the lost context when the runtime id is gone (Chrome strips `storage` and `runtime`
+  // from an orphaned page, so the failure is often a TypeError rather than a message) or when the
+  // extension says so itself.
+  function isOrphanedFailure(error) {
+    return !contextAlive() || isContextInvalidError(error);
+  }
+
+  // Every failed call into the extension goes through here. A failure caused by the lost context is
+  // the orphaned state, which markDead() reports once; anything else is a real failure and is logged.
+  function reportFailure(error, scope, message) {
+    if (isOrphanedFailure(error)) {
+      markDead();
+      return;
+    }
+    log.error(scope, message, error);
+  }
+
   async function sendMessage(message) {
     try {
       return await api.runtime.sendMessage(message);
     } catch (error) {
-      if (isContextInvalidError(error)) {
+      if (isOrphanedFailure(error)) {
         markDead();
       } else {
         // The background listener itself threw, or the message could not be routed.
@@ -414,13 +431,12 @@
   function persistExecuted() {
     if (!contextAlive()) return;
     try {
+      // The executed set is what stops a command running twice after a reload; losing a write is serious.
       api.storage.local.set({ [EXECUTED_KEY]: executed }).catch((error) => {
-        // The executed set is what stops a command running twice after a reload; losing a write is serious.
-        log.error('storage', 'Saving the executed-call set failed; a reload may run an already-run call again', error);
+        reportFailure(error, 'storage', 'Saving the executed-call set failed; a reload may run an already-run call again');
       });
     } catch (error) {
-      // Dead context; nothing to persist.
-      log.error('storage', 'Writing the executed-call set threw', error);
+      reportFailure(error, 'storage', 'Writing the executed-call set threw');
     }
   }
 
@@ -437,11 +453,10 @@
     if (!contextAlive()) return;
     try {
       api.storage.local.set({ [PROMPTED_KEY]: prompted }).catch((error) => {
-        log.error('storage', 'Saving the prompted-conversations map failed; the panel may offer Send Core Prompt again', error);
+        reportFailure(error, 'storage', 'Saving the prompted-conversations map failed; the panel may offer Send Core Prompt again');
       });
     } catch (error) {
-      // Dead context; nothing to persist.
-      log.error('storage', 'Writing the prompted-conversations map threw', error);
+      reportFailure(error, 'storage', 'Writing the prompted-conversations map threw');
     }
   }
 
@@ -1579,11 +1594,10 @@
     lastUpdateCheck = day;
     try {
       api.storage.local.set({ [UPDATE_CHECK_KEY]: day }).catch((error) => {
-        log.error('storage', 'Saving the update-check day failed; the check may run twice today', error);
+        reportFailure(error, 'storage', 'Saving the update-check day failed; the check may run twice today');
       });
     } catch (error) {
-      // Dead context; the check simply runs again next time.
-      log.error('storage', 'Writing the update-check day threw', error);
+      reportFailure(error, 'storage', 'Writing the update-check day threw');
     }
   }
 
@@ -1702,7 +1716,7 @@
       api.storage.onChanged.addListener(onStorageChanged);
       api.runtime.onMessage.addListener(onRuntimeMessage);
     } catch (error) {
-      log.error('content', 'Registering listeners failed (orphaned context) on load', error);
+      reportFailure(error, 'content', 'Registering listeners failed on load');
       markDead();
       return;
     }
@@ -1720,7 +1734,7 @@
         [UPDATE_CHECK_KEY]: '',
       });
     } catch (error) {
-      log.error('storage', 'Reading the initial settings failed', error);
+      reportFailure(error, 'storage', 'Reading the initial settings failed');
       markDead();
       return;
     }
@@ -1764,6 +1778,10 @@
       })
       .catch((error) => {
         // Storage failed; still observe so the panel and the loop keep working.
+        if (isOrphanedFailure(error)) {
+          markDead();
+          return;
+        }
         log.error('storage', 'The initial settings read failed; the panel starts with defaults', error);
         if (dead) return;
         updateIndicator();

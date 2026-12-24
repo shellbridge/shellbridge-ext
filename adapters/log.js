@@ -48,22 +48,32 @@
     }
   }
 
-  // Records one failure under `scope` — content, exec, delivery, goal, prompt, storage, health,
-  // native, background, popup, or adapter:<provider>. `detail` is the Error or the extra data
-  // devtools should show next to the line; an object is passed through so a stack stays clickable.
-  function error(scope, message, detail) {
+  function write(level, scope, message, detail) {
     if (!enabled) return;
     const target = typeof console !== 'undefined' ? console : null;
-    if (!target || typeof target.error !== 'function') return;
+    if (!target || typeof target[level] !== 'function') return;
     const now = Date.now();
-    const key = `${scope}\u0000${message}\u0000${detailKey(detail)}`;
+    const key = `${level}\u0000${scope}\u0000${message}\u0000${detailKey(detail)}`;
     const seenAt = lastSeen.get(key);
     if (seenAt !== undefined && now - seenAt < REPEAT_WINDOW_MS) return;
     lastSeen.set(key, now);
     if (lastSeen.size > MAX_TRACKED) prune(now);
     const prefix = `[ShellBridge:${scope}]`;
-    if (detail === undefined) target.error(prefix, message);
-    else target.error(prefix, message, detail);
+    if (detail === undefined) target[level](prefix, message);
+    else target[level](prefix, message, detail);
+  }
+
+  // Records one failure under `scope` — content, exec, delivery, goal, prompt, storage, health,
+  // native, background, popup, or adapter:<provider>. `detail` is the Error or the extra data
+  // devtools should show next to the line; an object is passed through so a stack stays clickable.
+  function error(scope, message, detail) {
+    write('error', scope, message, detail);
+  }
+
+  // A state the extension expects and handles, which the reader should know about but which is not
+  // a failure: an orphaned page after the extension was reloaded, for instance.
+  function warn(scope, message, detail) {
+    write('warn', scope, message, detail);
   }
 
   // The test suites exercise failure paths on purpose; their output must stay test output, so they
@@ -72,5 +82,5 @@
     enabled = Boolean(next);
   }
 
-  return { error, setEnabled };
+  return { error, warn, setEnabled };
 });

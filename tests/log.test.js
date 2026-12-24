@@ -11,18 +11,47 @@ const LOG_PATH = require.resolve('../adapters/log.js');
 function freshLog(clock = { now: 1_000_000 }) {
   delete require.cache[LOG_PATH];
   const calls = [];
+  const warnings = [];
   const originalError = console.error;
+  const originalWarn = console.warn;
   const originalNow = Date.now;
   console.error = (...args) => calls.push(args);
+  console.warn = (...args) => warnings.push(args);
   Date.now = () => clock.now;
   const log = require('../adapters/log.js');
   const restore = () => {
     console.error = originalError;
+    console.warn = originalWarn;
     Date.now = originalNow;
     delete require.cache[LOG_PATH];
   };
-  return { log, calls, clock, restore };
+  return { log, calls, warnings, clock, restore };
 }
+
+test('a warning is written to console.warn, not console.error, with the same prefix', () => {
+  const { log, calls, warnings, restore } = freshLog();
+  try {
+    log.warn('content', 'the context is gone');
+    assert.equal(calls.length, 0, 'an expected state must not show up as an error');
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0][0], '[ShellBridge:content]');
+    assert.equal(warnings[0][1], 'the context is gone');
+  } finally {
+    restore();
+  }
+});
+
+test('a warning and an error with the same text are both written', () => {
+  const { log, calls, warnings, restore } = freshLog();
+  try {
+    log.warn('content', 'same text');
+    log.error('content', 'same text');
+    assert.equal(warnings.length, 1);
+    assert.equal(calls.length, 1);
+  } finally {
+    restore();
+  }
+});
 
 test('log.js parses as a classic script for the published packages', () => {
   const vm = require('node:vm');

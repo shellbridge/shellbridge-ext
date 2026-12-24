@@ -28,9 +28,13 @@ function stub() {
 // from the `chrome` object, so init() fails to register listeners and goes straight to markDead().
 function bootOrphaned() {
   const lines = [];
+  const warnings = [];
   const timers = [];
   const sandbox = {
-    console: { error: (...args) => lines.push(args.map(String).join(' ')) },
+    console: {
+      error: (...args) => lines.push(args.map(String).join(' ')),
+      warn: (...args) => warnings.push(args.map(String).join(' ')),
+    },
     setInterval: (fn, ms) => { const t = { fn, ms }; timers.push(t); return t; },
     clearInterval() {},
     setTimeout: () => ({}),
@@ -45,7 +49,7 @@ function bootOrphaned() {
   vm.runInContext(LOG_JS, sandbox);
   vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(CONTENT_JS, sandbox);
-  return { lines, sandbox };
+  return { lines, warnings, sandbox };
 }
 
 // The composer belongs to the stop control while a reply generates, so a first
@@ -74,14 +78,12 @@ test('a busy delivery is waited out and its attempt handed back', () => {
   assert.ok(body.indexOf('if (sent.busy)') < body.indexOf('pendingDeliveries.splice(index, 1)'), 'busy must be checked before the entry leaves the queue');
 });
 
-test('an orphaned page reports the lost context once and releases without a second failure', () => {
-  const { lines, sandbox } = bootOrphaned();
-  assert.ok(
-    lines.some((line) => line.includes('Registering listeners failed (orphaned context) on load')),
-    `expected the orphaned-context line, got: ${JSON.stringify(lines)}`,
-  );
-  assert.ok(lines.some((line) => line.includes('The extension context is gone')));
-  // The missing storage/runtime events are the expected shape of a dead context, not a failure.
-  assert.deepEqual(lines.filter((line) => line.includes('Removing listeners during release failed')), []);
+test('an orphaned page reports the lost context once as a warning and logs no error', () => {
+  const { lines, warnings, sandbox } = bootOrphaned();
+  const notices = warnings.filter((line) => line.includes('The extension context is gone'));
+  assert.equal(notices.length, 1, `expected exactly one orphaned-context warning, got: ${JSON.stringify(warnings)}`);
+  // The failures that orphaning causes (a missing `storage`, a TypeError on load) are the expected
+  // shape of a dead context, not errors for the reader to chase.
+  assert.deepEqual(lines, [], `an orphaned page must not log errors, got: ${JSON.stringify(lines)}`);
   assert.equal(sandbox.__shellbridgeContent, undefined, 'a dead instance must not stay registered');
 });

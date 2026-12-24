@@ -38,7 +38,7 @@ Where the lines land depends on the context, and each context has its own DevToo
 
 A failure that repeats — a daemon that stays down, a composer that keeps refusing — is written at most once per 10 s, so a poll every few seconds cannot bury the rest. The dedupe key is the scope, the message and the error text; a different failure is always written.
 
-`log.error` is written for the human reading the console, so the message says what failed and what it costs ("Saving the executed-call set failed; a reload may run an already-run call again"), not just that something threw. When a failure has a user-visible status in the panel, the log line goes next to it, not instead of it.
+`log.error` is written for the human reading the console, so the message says what failed and what it costs ("Saving the executed-call set failed; a reload may run an already-run call again"), not just that something threw. When a failure has a user-visible status in the panel, the log line goes next to it, not instead of it. A state the extension expects and handles, such as an orphaned page after an extension reload, is `log.warn`, not `log.error`: it is written once and is not a failure to chase.
 
 The test suites switch the channel off with `ShellBridgeLog.setEnabled(false)`: they drive failure paths on purpose, and their output must stay test output.
 
