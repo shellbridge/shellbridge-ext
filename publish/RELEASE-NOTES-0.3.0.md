@@ -1,4 +1,4 @@
-# ShellBridge extension 0.2.10
+# ShellBridge extension 0.3.0
 
 Release notes for the browser extension (Chrome and Firefox). Changes are listed against 0.2.9.
 

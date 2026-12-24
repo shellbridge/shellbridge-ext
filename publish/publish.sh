@@ -9,6 +9,9 @@
 #   bash publish/publish.sh --bump patch    # raise manifest.json 0.2.1 -> 0.2.2, then build
 #                                           # (patch | minor | major)
 #
+# Versions are X.Y.Z with every part a single digit (0-9). A part never reaches 10: after 0.2.9
+# comes 0.3.0, and after 0.9.9 comes 1.0.0. 0.2.10 is refused, and --bump carries overflow.
+#
 # Output (publish/dist/, gitignored):
 #   shellbridge-chrome-<version>.zip   upload to the Chrome Web Store
 #   shellbridge-firefox-<version>.zip  upload to addons.mozilla.org
@@ -81,6 +84,9 @@ let [major, minor, patch] = match.slice(1).map(Number);
 if (part === 'major') { major += 1; minor = 0; patch = 0; }
 else if (part === 'minor') { minor += 1; patch = 0; }
 else { patch += 1; }
+// Each part is one digit: a part that reaches 10 carries into the part before it.
+if (patch > 9) { patch = 0; minor += 1; }
+if (minor > 9) { minor = 0; major += 1; }
 const next = `${major}.${minor}.${patch}`;
 fs.writeFileSync(file, text.replace(match[0], `  "version": "${next}"`));
 console.log(`manifest.json version ${match[0].match(/"(\d[\d.]*)"$/)[1]} -> ${next}`);
@@ -90,7 +96,9 @@ fi
 if [ -z "$version" ]; then
   version="$(node -p "require('./manifest.json').version")"
 fi
-[[ "$version" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || die "version '$version' must be 1-4 dot-separated numbers"
+# Each part is a single digit, so the sequence runs 0.2.8, 0.2.9, 0.3.0 and never 0.2.10.
+[[ "$version" =~ ^[0-9]\.[0-9]\.[0-9]$ ]] ||
+  die "version '$version' must be X.Y.Z with each part 0-9 (after 0.2.9 comes 0.3.0, never 0.2.10)"
 [[ "$firefox_id" =~ ^[^@[:space:]]+@[^@[:space:]]+$ ]] || die "firefox id '$firefox_id' must look like name@domain"
 
 # Everything the extension loads at runtime. Keep this list in sync with manifest.json.

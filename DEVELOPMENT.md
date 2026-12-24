@@ -255,6 +255,8 @@ bash publish/publish.sh --chrome                 # Chrome Web Store only
 bash publish/publish.sh --firefox --keep         # AMO package, keep unpacked build
 ```
 
+Versions are `X.Y.Z` with every part a single digit (0-9). After `0.2.9` the next version is `0.3.0`; `0.2.10` never exists. The script refuses any other form, and `--bump` carries overflow (`--bump patch` on `0.2.9` gives `0.3.0`).
+
 Output in `publish/dist/` (gitignored):
 
 - `shellbridge-chrome-<version>.zip`: Chrome Web Store
