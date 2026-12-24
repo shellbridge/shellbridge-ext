@@ -738,15 +738,22 @@
         return targetOrigin && targetOrigin !== here ? chatUrl : null;
       },
 
-      getConversationId() {
+      // Whether the page is a fresh chat whose id is session-scoped. Independent of the nonce: when storage
+      // is blocked the id carries no `#session=` part, but the chat is still the shared fresh one.
+      isFreshChat() {
         const path = window.location.pathname.replace(/\/+$/, '');
         // The literal paths are matched exactly (Copilot's fresh "/" and "/chat"
         // must not swallow every conversation below them); a prefix covers its
         // own path and anything built from it.
-        const scoped =
+        return (
           sessionScopedPaths.includes(path) ||
-          sessionScopedPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
-        if (!scoped) return `${window.location.origin}${path}`;
+          sessionScopedPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))
+        );
+      },
+
+      getConversationId() {
+        const path = window.location.pathname.replace(/\/+$/, '');
+        if (!this.isFreshChat()) return `${window.location.origin}${path}`;
         const base = `${window.location.origin}${path}`;
         const nonce = sessionScopedRoot ? sessionNonce(name) : '';
         return nonce ? `${base}#session=${nonce}` : base;

@@ -499,7 +499,7 @@
     const conversationId = adapter.getConversationId();
     const mapped = promptSentHere();
     // A real conversation's map entry is trusted; a fresh chat's id is shared by every anonymous chat in this tab.
-    const fresh = conversationId.includes('#session=');
+    const fresh = adapter.isFreshChat?.() === true;
     if (mapped && !fresh) return;
     const now = Date.now();
     if (now - (lastPromptProbe[conversationId] ?? 0) < PROMPT_PROBE_MS) return;
@@ -1513,6 +1513,7 @@
   function scheduleUpdateCheck(text, day, baseline) {
     if (!text) return;
     let conversationId = adapter.getConversationId();
+    const startedFresh = adapter.isFreshChat?.() === true;
     const deadline = Date.now() + UPDATE_CHECK_MAX_WAIT_MS;
     const tick = async () => {
       if (dead || !state.enabled) return;
@@ -1521,7 +1522,7 @@
       if (conversationId && currentId !== conversationId) {
         // A fresh chat (session-scoped id) moves to its own URL when the first reply arrives in the same tab.
         // That is the same conversation, so follow it; any other move is a real switch and the check is dropped.
-        if (!(conversationId.includes('#session=') && answered)) {
+        if (!(startedFresh && answered)) {
           log.error('prompt', 'The update check was dropped: the conversation changed before the model answered the core prompt');
           return;
         }

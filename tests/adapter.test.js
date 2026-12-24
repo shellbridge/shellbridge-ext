@@ -831,6 +831,15 @@ test('chatgpt scopes a root-path chat to a per-tab session', () => {
   // A fresh tab gets its own id.
   const otherTab = loadForDocument('chatgpt', documentFor({}), { sessionStorage: makeStorage() });
   assert.notEqual(otherTab.adapter.getConversationId(), id);
+  // The chat is fresh either way.
+  assert.equal(first.adapter.isFreshChat(), true);
+
+  // With storage blocked the id has no nonce, but the chat is still the fresh one, not a conversation.
+  const blocked = loadForDocument('chatgpt', documentFor({}), {
+    sessionStorage: { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } },
+  });
+  assert.equal(blocked.adapter.getConversationId(), 'https://chatgpt.com');
+  assert.equal(blocked.adapter.isFreshChat(), true);
 
   // A real conversation path identifies itself and writes nothing.
   const writes = [];
