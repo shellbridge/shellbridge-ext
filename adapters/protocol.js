@@ -257,17 +257,25 @@ Reply to this prompt with one concise line saying ShellBridge is ready, with no 
     return calls;
   }
 
-  // The calls of one code block, or [] when the block is not a call carrier. A block qualifies
-  // when, with its complete call tags removed, only whitespace and at most the short language
-  // label of a fenced block remain — so a response quoting a call in prose runs nothing. The
-  // prompt's own example bodies are never calls, so a block echoing the prompt runs nothing either.
+  // The calls of one code block, or [] when the block is not a call carrier. The text around the
+  // calls must be: before the first call, nothing or the short language label of a fenced block;
+  // between calls, whitespace only; after the last call, nothing, or a stray closing fence (3+
+  // backticks, as a renderer leaves it when the fence is glued to prose), with anything after it.
+  // Plain prose quoting a call runs nothing. The prompt's own example bodies are never calls,
+  // so a block echoing the prompt runs nothing either.
   function blockCalls(text) {
     const trimmed = String(text || '').trim();
     if (!trimmed || !/<shell_(?:call|goal)\b/i.test(trimmed)) return [];
     const calls = callsInText(trimmed).filter((call) => !isPlaceholder(call));
     if (!calls.length) return [];
-    const remainder = trimmed.split(CALL_PATTERN).filter((_, index) => index % 4 === 0).join('').trim();
-    return !remainder || LANGUAGE_LABEL_PATTERN.test(remainder) ? calls : [];
+    const pieces = trimmed.split(CALL_PATTERN).filter((_, index) => index % 4 === 0).map((piece) => piece.trim());
+    const leading = pieces[0];
+    const middle = pieces.slice(1, -1);
+    const trailing = pieces[pieces.length - 1];
+    const leadingOk = !leading || LANGUAGE_LABEL_PATTERN.test(leading);
+    const middleOk = middle.every((piece) => piece === '');
+    const trailingOk = !trailing || /^`{3,}/.test(trailing);
+    return leadingOk && middleOk && trailingOk ? calls : [];
   }
 
   // Returns the first complete <shell_call> or <shell_goal> in `text`, or null.

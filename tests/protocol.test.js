@@ -101,6 +101,30 @@ test('blockCalls returns nothing for an empty or call-free block', () => {
   assert.deepEqual(blockCalls('<shell_result exit_code="0">ok</shell_result>'), []);
 });
 
+test('blockCalls accepts a closing fence glued to the prose after the call', () => {
+  const multiline = [
+    '<shell_call id="5" cwd="." timeout="60">',
+    'echo "cost: $5" && printf \'%s\\n\' "${gitCode}"',
+    '</shell_call>',
+    "```The module's parser defect is now patched.",
+  ].join('\n');
+  const calls = blockCalls(multiline);
+  assert.deepEqual(calls.map((call) => call.id), ['5']);
+  assert.equal(calls[0].cmd, 'echo "cost: $5" && printf \'%s\\n\' "${gitCode}"');
+});
+
+test('blockCalls accepts a bare closing fence and a fence followed by prose on its own line', () => {
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\n```').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\n```\nDone.').map((call) => call.cmd), ['pwd']);
+});
+
+test('blockCalls still rejects fence-less prose after a call and prose between calls', () => {
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!'), []);
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!\n```'), []);
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call> and then <shell_call id="2">ls</shell_call>'), []);
+  assert.deepEqual(blockCalls('Intro text\n<shell_call id="1">pwd</shell_call>\n```'), []);
+});
+
 test('formatShellResults keeps call order and separates results by a blank line', () => {
   const text = formatShellResults([
     { exitCode: 0, output: 'first', id: '1' },
