@@ -42,7 +42,8 @@ function fakePort(name) {
 }
 
 // `stored` is the contents of storage.local; `writes` records every set call.
-function boot({ stored = {}, writes = [] } = {}) {
+// `tabGet` replaces tabs.get; `logLines`, when given, turns the error channel back on and collects it.
+function boot({ stored = {}, writes = [], tabGet = async () => null, logLines = null } = {}) {
   const ports = [];
   const timers = [];
   let platformInfoCalls = 0;
@@ -53,7 +54,7 @@ function boot({ stored = {}, writes = [] } = {}) {
     return out;
   };
   const sandbox = {
-    console,
+    console: logLines ? { error: (...args) => logLines.push(args.map(String).join(' ')) } : console,
     URL,
     setInterval(fn, ms) {
       const timer = { fn, ms, cleared: false };
@@ -84,7 +85,7 @@ function boot({ stored = {}, writes = [] } = {}) {
           },
         },
       },
-      tabs: { get: async () => null, query: async () => [], sendMessage: async () => ({}) },
+      tabs: { get: tabGet, query: async () => [], sendMessage: async () => ({}) },
       scripting: { executeScript: async () => {} },
     },
   };
@@ -92,7 +93,7 @@ function boot({ stored = {}, writes = [] } = {}) {
   vm.createContext(sandbox);
   vm.runInContext(LOG_JS, sandbox);
   // These tests drive failure paths on purpose; the extension's error channel would only add noise.
-  sandbox.ShellBridgeLog.setEnabled(false);
+  sandbox.ShellBridgeLog.setEnabled(Boolean(logLines));
   vm.runInContext(PROTOCOL_JS, sandbox);
   vm.runInContext(BACKGROUND_JS, sandbox);
   // Returns the response promise; the listener answers through sendResponse.
@@ -101,6 +102,25 @@ function boot({ stored = {}, writes = [] } = {}) {
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('ENSURE_CONTENT treats a tab with no readable URL as unsupported without logging a failure', async () => {
+  for (const url of [undefined, '']) {
+    const logLines = [];
+    const { send } = boot({ tabGet: async () => ({ id: 7, url }), logLines });
+    const response = await send({ type: 'ENSURE_CONTENT', tabId: 7 });
+    assert.deepEqual(response, { ok: false, status: 'unsupported' });
+    assert.deepEqual(logLines, [], `no failure line expected for url ${JSON.stringify(url)}`);
+  }
+});
+
+test('ENSURE_CONTENT still logs a URL that is present but malformed', async () => {
+  const logLines = [];
+  const { send } = boot({ tabGet: async () => ({ id: 7, url: 'not a url' }), logLines });
+  const response = await send({ type: 'ENSURE_CONTENT', tabId: 7 });
+  assert.deepEqual(response, { ok: false, status: 'unsupported' });
+  assert.equal(logLines.length, 1);
+  assert.match(logLines[0], /A tab URL could not be parsed/);
+});
 
 test('TEST_HEALTH connects to the native host and returns its health reply', async () => {
   const { ports, send } = boot();

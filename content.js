@@ -296,11 +296,13 @@
     promptSentWatch = null;
     observer?.disconnect();
     observer = null;
+    // Chrome strips `storage` (and parts of `runtime`) from an orphaned content script, which is the
+    // very state markDead() releases from: a missing event is the expected shape there, not a failure,
+    // and the dead extension cannot see these listeners anyway.
     try {
-      api.storage.onChanged.removeListener(onStorageChanged);
-      api.runtime.onMessage.removeListener(onRuntimeMessage);
+      api.storage?.onChanged?.removeListener(onStorageChanged);
+      api.runtime?.onMessage?.removeListener(onRuntimeMessage);
     } catch (error) {
-      // Orphaned context: the dead extension cannot see these listeners anyway.
       log.error('content', 'Removing listeners during release failed', error);
     }
     if (approvalResolve) {
@@ -1482,6 +1484,52 @@
     });
   }
 
+  // How often, and for how long, the update check waits for the model to finish answering the core prompt.
+  const UPDATE_CHECK_POLL_MS = 1500;
+  const UPDATE_CHECK_MAX_WAIT_MS = 180000;
+
+  // Sends the daily update check as its own user message, once the model has answered the core prompt.
+  // `baseline` is the count of model replies when the core prompt went out: the check waits for one more
+  // reply to appear and finish, so it never lands on top of a stream or ahead of the reply it follows.
+  // The day is stored only after the send, and a check that never found a quiet moment is dropped
+  // without using up the day.
+  function scheduleUpdateCheck(text, day, baseline) {
+    if (!text) return;
+    const conversationId = adapter.getConversationId();
+    const deadline = Date.now() + UPDATE_CHECK_MAX_WAIT_MS;
+    const tick = async () => {
+      if (dead || !state.enabled) return;
+      const currentId = adapter.getConversationId();
+      if (conversationId && currentId !== conversationId) {
+        log.error('prompt', 'The update check was dropped: the conversation changed before the model answered the core prompt');
+        return;
+      }
+      if (Date.now() > deadline) {
+        log.error('prompt', 'The update check was dropped: the model did not finish answering the core prompt in time');
+        return;
+      }
+      const answered = adapter.getModelResponses().length > baseline;
+      if (!answered || llmBusyNow() || !responseSettled() || inFlight) {
+        setTimeout(tick, UPDATE_CHECK_POLL_MS);
+        return;
+      }
+      try {
+        const sent = await sendToChat(text);
+        if (dead) return;
+        if (sent.ok) {
+          rememberUpdateCheck(day);
+        } else if (sent.retryable) {
+          setTimeout(tick, UPDATE_CHECK_POLL_MS);
+        } else {
+          log.error('prompt', `The update check did not send: ${sent.error}`, sent);
+        }
+      } catch (error) {
+        log.error('prompt', 'Sending the update check threw', error);
+      }
+    };
+    setTimeout(tick, UPDATE_CHECK_POLL_MS);
+  }
+
   // Stores the day of a sent update check, so the next first prompt on this day omits it.
   // Written only after a successful send: a failed insert must not use up the day.
   function rememberUpdateCheck(day) {
@@ -1500,22 +1548,30 @@
   // Landing pages whose send control cannot work under a scripted click hand
   // the prompt off to the real chat origin instead. The prompt is carried in the
   // URL fragment, which the chat page's adapter picks up on load.
-  function handoffUrl(text) {
+  // The update check, when due, rides along as a second fragment parameter and goes out as its own message.
+  function handoffUrl(text, update) {
     const target = adapter.handoffUrl?.();
     if (!target) return null;
     const url = new URL(target);
-    url.hash = new URLSearchParams({ shellbridge_prompt: text }).toString();
+    const fields = { shellbridge_prompt: text };
+    if (update?.text) {
+      fields.shellbridge_update = update.text;
+      fields.shellbridge_update_day = update.day;
+    }
+    url.hash = new URLSearchParams(fields).toString();
     return url.toString();
   }
 
-  // Reads a pending handoff prompt, if any, and consumes it so a reload of the
-  // chat page never re-sends an old bootstrap prompt.
-  function takeHandoffPrompt() {
+  // Reads a pending handoff, if any, and consumes it so a reload of the chat page never re-sends an old
+  // bootstrap prompt. `update` is the separate update-check message the handoff carries, or null.
+  function takeHandoff() {
     const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const text = params.get('shellbridge_prompt');
     if (!text) return null;
+    const updateText = params.get('shellbridge_update');
+    const updateDay = params.get('shellbridge_update_day');
     history.replaceState(null, '', window.location.pathname + window.location.search);
-    return text;
+    return { text, update: updateText && updateDay ? { text: updateText, day: updateDay } : null };
   }
 
   // Every first-turn send goes through here so the environment block is built
@@ -1527,16 +1583,18 @@
     setStatus('Sending…');
     const built = await buildFirstPrompt(basePrompt);
     if (dead) return { ok: false, error: 'ShellBridge disconnected' };
-    const url = handoffUrl(built.text);
+    const url = handoffUrl(built.text, built.updateText ? { text: built.updateText, day: built.checkedOn } : null);
     if (url) {
-      rememberUpdateCheck(built.checkedOn);
       window.location.href = url;
       return { ok: true, handedOff: true, url };
     }
+    const baseline = adapter.getModelResponses().length;
     const sent = await sendToChat(built.text);
     if (sent.ok) {
-      rememberUpdateCheck(built.checkedOn);
       if (mark) markPromptSent(adapter.getConversationId());
+      // Only the core prompt is answered by the model; a popup install step is its own conversation turn
+      // and carries no update check, so the check follows the core prompt alone.
+      if (mark) scheduleUpdateCheck(built.updateText, built.checkedOn, baseline);
     }
     return sent;
   }
@@ -1639,16 +1697,20 @@
         checkDaemonHealth();
         if (promptSentHere()) refreshGoalState();
         observe();
-        const handoff = takeHandoffPrompt();
+        const handoff = takeHandoff();
         if (handoff) {
           setStatus('Sending…');
-          sendToChat(handoff).then((sent) => {
+          const baseline = adapter.getModelResponses().length;
+          sendToChat(handoff.text).then((sent) => {
             if (dead) return;
             setStatus(sent.ok ? 'Prompt sent' : `Error: ${sent.error}`);
             if (!sent.ok) log.error('prompt', `The handed-off prompt did not send: ${sent.error}`, sent);
             // This is the chat page the marketing page handed the core prompt to: it is the one
             // that was prompted, so the panel here offers Stop.
-            if (sent.ok) markPromptSent(adapter.getConversationId());
+            if (sent.ok) {
+              markPromptSent(adapter.getConversationId());
+              if (handoff.update) scheduleUpdateCheck(handoff.update.text, handoff.update.day, baseline);
+            }
           }).catch((error) => {
             log.error('prompt', 'Sending the handed-off prompt threw', error);
             if (!dead) setStatus(`Error: ${error instanceof Error ? error.message : String(error)}`);

@@ -155,6 +155,8 @@ const PROVIDERS = {
 };
 
 function providerForUrl(url) {
+  // A tab without a readable URL (no host access, or still loading) is simply unsupported.
+  if (!url) return null;
   let hostname;
   try {
     hostname = new URL(url).hostname;

@@ -14,7 +14,7 @@ const {
   appendEnvironment,
   localDateKey,
   shouldCheckUpdate,
-  updateCheckBlock,
+  updateCheckMessage,
   buildFirstPrompt,
   goalReminderCooldown,
   reminderCounter,
@@ -322,43 +322,46 @@ test('shouldCheckUpdate skips when the stored day is today', () => {
   assert.equal(shouldCheckUpdate('2026-12-22', '2026-12-22'), false);
 });
 
-test('updateCheckBlock names the installed version and asks for a lookup', () => {
-  const block = updateCheckBlock({ ok: true, version: 'v0.1.0' });
-  assert.match(block, /^<daemon_update_check>/);
-  assert.match(block, /Installed ShellBridge daemon version: 0\.1\.0\./);
-  assert.match(block, /shellbridge\.dpax\.fr\/download\//);
-  assert.match(block, /ShellBridge_<version>/);
-  assert.match(block, /<\/daemon_update_check>$/);
+test('updateCheckMessage is a standalone request naming the installed version', () => {
+  const message = updateCheckMessage({ ok: true, version: 'v0.1.0' });
+  assert.match(message, /^Please check now whether a newer ShellBridge daemon release exists\./);
+  assert.match(message, /Installed ShellBridge daemon version: 0\.1\.0\./);
+  assert.match(message, /shellbridge\.dpax\.fr\/download\//);
+  assert.match(message, /ShellBridge_<version>/);
+  assert.match(message, /needs an answer in this reply/);
+  assert.doesNotMatch(message, /daemon_update_check/);
+  assert.doesNotMatch(message, /say nothing/i);
 });
 
-test('updateCheckBlock reports an old daemon without a version as older than 0.1.0 and still offers', () => {
-  const block = updateCheckBlock({ ok: true, os: 'linux' });
-  assert.match(block, /unknown, older than 0\.1\.0/);
-  assert.match(block, /offer to guide the update/);
+test('updateCheckMessage reports an old daemon without a version as older than 0.1.0 and still offers', () => {
+  const message = updateCheckMessage({ ok: true, os: 'linux' });
+  assert.match(message, /unknown, older than 0\.1\.0/);
+  assert.match(message, /offer to guide the update/);
 });
 
-test('updateCheckBlock is skipped for dev and empty versions and without a daemon', () => {
-  assert.equal(updateCheckBlock({ ok: true, version: 'dev' }), '');
-  assert.equal(updateCheckBlock({ ok: true, version: '  ' }), '');
-  assert.equal(updateCheckBlock(null), '');
-  assert.equal(updateCheckBlock(undefined), '');
+test('updateCheckMessage is skipped for dev and empty versions and without a daemon', () => {
+  assert.equal(updateCheckMessage({ ok: true, version: 'dev' }), '');
+  assert.equal(updateCheckMessage({ ok: true, version: '  ' }), '');
+  assert.equal(updateCheckMessage(null), '');
+  assert.equal(updateCheckMessage(undefined), '');
 });
 
-test('buildFirstPrompt adds the update check after the environment, once per day', () => {
+test('buildFirstPrompt keeps the update check out of the core prompt and returns it as its own message, once per day', () => {
   const first = buildFirstPrompt({ basePrompt: 'base', health: HEALTH, lastCheckDate: '', today: '2026-12-22' });
   assert.equal(first.checkedOn, '2026-12-22');
-  assert.ok(first.text.indexOf('<environment>') < first.text.indexOf('<daemon_update_check>'));
-  assert.match(first.text, /Installed ShellBridge daemon version: 0\.1\.0\./);
+  assert.match(first.text, /<environment>/);
+  assert.doesNotMatch(first.text, /Installed ShellBridge daemon version/);
+  assert.match(first.updateText, /Installed ShellBridge daemon version: 0\.1\.0\./);
 
   const again = buildFirstPrompt({ basePrompt: 'base', health: HEALTH, lastCheckDate: '2026-12-22', today: '2026-12-22' });
   assert.equal(again.checkedOn, null);
-  assert.doesNotMatch(again.text, /daemon_update_check/);
+  assert.equal(again.updateText, '');
   assert.match(again.text, /<environment>/);
 });
 
 test('buildFirstPrompt sends the bare prompt and no check when the daemon is unreachable', () => {
   const built = buildFirstPrompt({ basePrompt: 'base', health: null, lastCheckDate: '', today: '2026-12-22' });
-  assert.deepEqual(built, { text: 'base', checkedOn: null });
+  assert.deepEqual(built, { text: 'base', updateText: '', checkedOn: null });
 });
 
 // Firefox content scripts see `window` and `globalThis` as different objects, and
@@ -390,7 +393,7 @@ test('resolveCorePrompt returns the stored prompt, or the default when none is u
 
 test('composePrompt fills section 9 of the core prompt with the trimmed user instructions', () => {
   const composed = CORE.composePrompt(CORE.DEFAULT_CORE_PROMPT, '  Answer in French.\n');
-  assert.ok(composed.includes('## 9. User instructions\n\nAnswer in French.\n\nFor now, '));
+  assert.ok(composed.includes('## 9. User instructions\n\nAnswer in French.\n\nReply to this prompt '));
   assert.doesNotMatch(composed, /\{user_instructions\}/);
 });
 
@@ -417,13 +420,49 @@ test('the default core prompt keeps the shell_call protocol section', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /^# ShellBridge/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /<shell_call id="2" cwd="\." timeout="120">command here<\/shell_call>/);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /## 9\. User instructions\n\n\{user_instructions\}\n/);
-  assert.match(CORE.DEFAULT_CORE_PROMPT, /await the user's instructions in one concise line\.$/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /your reply is the goal and the first calls\.$/);
+});
+
+test('the default core prompt makes the first call mandatory and the acknowledgement unconditional', () => {
+  const prompt = CORE.DEFAULT_CORE_PROMPT;
+  assert.match(prompt, /First-reply rule \(highest priority\)/);
+  assert.match(prompt, /A prose-only reply to such a task is always wrong\./);
+  assert.match(prompt, /never write "no result has been received"/);
+  assert.match(prompt, /never ask the user to confirm that ShellBridge is installed, enabled, attached, or working/);
+  assert.match(prompt, /before your first call there is nothing missing/);
+  assert.match(prompt, /Do not describe ShellBridge as conditional/);
+  // The limitation may only be stated after a call went out, never because nothing has arrived yet.
+  assert.match(prompt, /you emitted at least one call in an earlier reply/);
+  assert.doesNotMatch(prompt, /or no result arrived, state the limitation/);
+});
+
+test('the default core prompt shows a complete first reply whose calls actually parse', () => {
+  const prompt = CORE.DEFAULT_CORE_PROMPT;
+  const start = prompt.indexOf('Example. The user writes');
+  const end = prompt.indexOf('The wrong reply is');
+  assert.ok(start > 0 && end > start);
+  const calls = CORE.callsInText(prompt.slice(start, end));
+  assert.deepEqual(calls.map((call) => [call.kind, call.id, call.action]), [
+    ['goal', '1', 'set'],
+    ['exec', '2', null],
+    ['exec', '3', null],
+  ]);
+  assert.ok(calls.every((call) => !CORE.isPlaceholder(call)), 'the example calls must be runnable, not placeholders');
 });
 
 test('the default core prompt forbids claiming ShellBridge status without proof', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /Never claim ShellBridge status without proof\./);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /A missing result proves nothing\./);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /Use ShellBridge before answering, not after\./);
+});
+
+test('the default core prompt tells the model to use ShellBridge instead of refusing for lack of a result', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /You have ShellBridge\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Never answer that you have no shell tool, no local access, or no verified `<shell_result>` yet/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /emitting the first call is how you obtain one/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /run the commands in your very first reply/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Never state this limitation before you have tried a call\./);
+  assert.doesNotMatch(CORE.DEFAULT_CORE_PROMPT, /It is not a native shell tool\./);
 });
 
 test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {

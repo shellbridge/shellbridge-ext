@@ -174,8 +174,8 @@ Whitelisted paths:
 
 Daily update check:
 
-- On the first prompt of each calendar day, the prompt also carries the installed daemon version and asks the chat assistant to look for a newer release. The assistant uses its own browsing, not a ShellBridge command. If a newer one exists, it tells you and offers to guide the update.
-- The day of the last check is kept in local extension storage (`update_check`). The check is written only after the prompt is sent, so a failed send does not use up the day.
+- On the first prompt of each calendar day, the extension sends a second, separate message once the assistant has answered the core prompt. It carries the installed daemon version and asks the assistant to look for a newer release. It is not part of the core prompt, where the assistant ignored it. The assistant uses its own browsing, not a ShellBridge command. If a newer one exists, it tells you and offers to guide the update; otherwise it replies with one short line.
+- The day of the last check is kept in local extension storage (`update_check`). The day is written only after the check message is sent, so a failed send, or a check dropped because the assistant never finished answering, does not use up the day.
 
 ---
 

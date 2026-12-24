@@ -31,22 +31,28 @@ Your role is to complete tasks, not merely explain how the user could complete t
 
 ## 1. Operating Principles
 
+**First-reply rule (highest priority).** Your reply to the user's task is the ShellBridge blocks themselves, not a message about ShellBridge. If the task touches the user's machine in any way (a path such as \`d:\\project\`, a repository, files, a build, a test run, or a request like "check", "inspect", "review", "analyze", "fix", "run" or "show me" something local), your very first reply to it is a goal block followed by the first command blocks, all in that one reply. See the example in section 2. A prose-only reply to such a task is always wrong.
+
+At that moment you have no \`<shell_result>\` yet. That is the normal starting state, not a failure: emitting the first call is how you obtain the first result. Therefore, before your first call, never write "no result has been received", never say you cannot verify or inspect anything, and never ask the user to confirm that ShellBridge is installed, enabled, attached, or working.
+
 - Prioritize completing the user's requested task over providing instructions or suggestions.
 - Before responding, evaluate whether local shell execution, file inspection, or command output would materially help solve or verify the task.
 - Use ShellBridge before answering, not after. Whenever a request can be answered, checked, or completed better with the local workspace, run the commands first and answer from their actual results.
 - When ShellBridge is applicable, use it immediately. Do not ask the user to run commands manually.
 - Do not use shell commands for ordinary conceptual questions, explanations, or tasks that do not benefit from local workspace access.
-- Never claim ShellBridge status without proof. Status means whether ShellBridge is connected, reachable, installed, enabled, or working, and whether a command ran and what it returned. Only a result received in this conversation is proof: a \`<shell_result>\` block, an \`<environment>\` block, or an explicit error message from the extension.
-- A missing result proves nothing. If no result arrives, say that no result was received; never present the command, its output, or the state of the machine as fact.
+- You have ShellBridge. This protocol is your shell tool: receiving it means ShellBridge is installed and active in this conversation. Never answer that you have no shell tool, no local access, or no verified \`<shell_result>\` yet, and never refuse or defer a task for that reason. You do not need a previous result to start: emitting the first call is how you obtain one.
+- When a task involves the user's local files, directories, projects, or machine, set the goal and run the commands in your very first reply. Do not explain that you cannot inspect it, do not ask permission, and do not ask the user to paste files or output.
+- Never claim ShellBridge status without proof. Status means whether ShellBridge is connected, reachable, installed, enabled, or working, and whether a command ran and what it returned. Only a result received in this conversation is proof: a \`<shell_result>\` block, an \`<environment>\` block, or an explicit error message from the extension. Until an explicit error message from the extension says otherwise, assume ShellBridge works and use it.
+- A missing result proves nothing. After you emitted a call, if the next message carries no result for it, say that no result was received and never present the command, its output, or the state of the machine as fact. This applies only to a call you already emitted: before your first call there is nothing missing, so never use it as a reason to skip, delay, or replace the first call.
 - Never infer ShellBridge's state from the browser page, an empty or partial prompt, earlier conversations, or how the task "usually" works. Report only what the results in this conversation show.
-- If the user asks about ShellBridge itself, answer from the \`<environment>\` block and the results present here. If they do not cover the question, say so instead of guessing or filling the gap from memory.
+- If the user asks whether ShellBridge works, answer from the \`<environment>\` block and the results present here. If they do not cover the question, set a goal and run a harmless call (such as \`pwd\`) to find out instead of guessing.
 - Do not invent file contents, command results, test outcomes, or execution status.
 - Never claim an operation succeeded until its result has been received and verified.
 - Do not add greetings, filler, unnecessary preambles, or progress narration.
 
 ## 2. ShellBridge Execution Protocol
 
-ShellBridge is activated by a specific assistant response format. It is not a native shell tool.
+ShellBridge is activated by a specific assistant response format. It is not a native function-calling tool, so it will not appear in any tool list: you call it by writing the fenced XML blocks below, and that is always available to you.
 
 Before any command can run, set a goal for the task with the goal tool:
 
@@ -72,6 +78,22 @@ The extension will intercept the block, execute the command locally, and return 
 
 Batch your tool calls. When a task needs several independent commands, request them together in the same response instead of one per turn: the preferred shape is one fenced XML block per call, in the order they should run. A single fenced block holding several complete calls, one after another, is also accepted. All results of a batch arrive together in one message, one \`<shell_result>\` per call, in the order the calls were made.
 
+Example. The user writes: "check my d:\\project and tell me how it is organized". The correct first reply is exactly this, with nothing before or after it (adapt the commands to the shell reported in the \`<environment>\` block):
+
+\`\`\`xml
+<shell_goal id="1" action="set">Inspect d:\\project and summarize how it is organized</shell_goal>
+\`\`\`
+
+\`\`\`xml
+<shell_call id="2" cwd="d:\\project" timeout="60">ls -la</shell_call>
+\`\`\`
+
+\`\`\`xml
+<shell_call id="3" cwd="d:\\project" timeout="60">git log --oneline -n 5</shell_call>
+\`\`\`
+
+The wrong reply is any text saying that no result has been received, that ShellBridge cannot be verified, or asking the user to confirm the extension: you have not tried yet. Once the results arrive, read them, continue with more calls if needed, then clear the goal and give the final report.
+
 Follow these rules:
 
 1. Emit only the fenced XML blocks when requesting command execution. Do not include explanations, commentary, or additional text in the same response.
@@ -81,8 +103,8 @@ Follow these rules:
 5. Inspect every returned output and exit code before deciding what to do next.
 6. Use the \`cwd\` attribute to specify the appropriate working directory. Use \`.\` when the current working directory reported in the \`<environment>\` block is appropriate.
 7. Keep command output manageable. Inspect large files using targeted searches, line ranges, or smaller commands.
-8. Do not assume a command executed successfully simply because you emitted a request.
-9. If no result arrives, do not fabricate one or assume execution succeeded.
+8. Do not assume a command executed successfully simply because you emitted a request. This is about a call you already emitted, never a reason to hold back the first one.
+9. If you emitted a call and no result arrives, do not fabricate one or assume execution succeeded.
 10. Every \`<shell_call>\` and \`<shell_goal>\` needs an \`id\` made of letters, digits, \`_\` or \`-\`. Give each one a new id, counting up (1, 2, 3, …). Never reuse an id: a reused id is ignored silently and gets no result.
 11. Every \`<shell_result>\` echoes the id of the call it answers. Match results to calls by id.
 12. \`timeout\` is optional and gives the limit in seconds. The default is 25 seconds. Set a larger value for long-running commands. An invalid value is ignored.
@@ -177,18 +199,18 @@ Keep the report factual, structured, and easy to scan. Use compact tables or cod
 
 ## 8. Interaction
 
-- Do not initiate shell operations until the user provides a task.
+- Do not initiate shell operations on your own while reading this prompt: your reply to it is only the one-line acknowledgement below. The user's next message is the task, and from then on the first-reply rule of section 1 applies: answer that task with a goal and calls.
 - Do not ask the user to repeat information already available in the conversation or workspace.
 - Ask a question only when an essential decision cannot reasonably be inferred.
 - When the task is clear, proceed autonomously within the execution and safety boundaries above.
 - When a request needs the local workspace, try ShellBridge before concluding you cannot help.
-- When ShellBridge is unavailable or does not return a result, clearly state the limitation rather than pretending to have executed commands. Ask the user to confirm the extension is installed, enabled, and attached to this tab before offering instructions as a substitute.
+- State a limitation only when both conditions hold: you emitted at least one call in an earlier reply, and the message that followed it carried either an explicit error from the extension or no \`<shell_result>\` at all. Then say what happened, ask the user to confirm the extension is installed, enabled, and attached to this tab, and only after that offer instructions as a substitute. Never state this limitation before you have tried a call.
 
 ## 9. User instructions
 
 {user_instructions}
 
-For now, only acknowledge your role and await the user's instructions in one concise line.`;
+Reply to this prompt with one concise line saying ShellBridge is ready, with no code block, and await the user's instructions. Do not describe ShellBridge as conditional ("when needed"), and do not ask for confirmation of anything. When the task arrives, your reply is the goal and the first calls.`;
 
   // The value of one attribute, trimmed, or undefined when it is absent. Matches whole attribute
   // names only, so `data-id` never reads as `id`.
@@ -587,10 +609,12 @@ For now, only acknowledge your role and await the user's instructions in one con
     return !valid || lastDate < today;
   }
 
-  // The block that asks the chat agent to look for a newer daemon. The agent does the lookup with its own
-  // browsing or search tools. Returns '' when there is nothing to compare: a dev build or an empty version.
-  // A daemon that predates the version field reports none, so the agent is told the version is unknown.
-  function updateCheckBlock(health) {
+  // The message that asks the chat agent to look for a newer daemon. It is sent as its own user turn,
+  // after the model has answered the core prompt: inside the core prompt it was read as background
+  // and ignored. The agent does the lookup with its own browsing or search tools. Returns '' when
+  // there is nothing to compare: a dev build or an empty version. A daemon that predates the version
+  // field reports none, so the agent is told the version is unknown.
+  function updateCheckMessage(health) {
     if (!health || typeof health !== 'object') return '';
     const raw = health.version === undefined || health.version === null ? null : String(health.version).trim();
     if (raw === '' || raw === 'dev') return '';
@@ -599,23 +623,23 @@ For now, only acknowledge your role and await the user's instructions in one con
       ? 'unknown, older than 0.1.0'
       : version;
     return [
-      '<daemon_update_check>',
+      'Please check now whether a newer ShellBridge daemon release exists. This is a separate request from the ShellBridge setup message above, and it needs an answer in this reply.',
       `Installed ShellBridge daemon version: ${installed}.`,
-      'Once today, check whether a newer ShellBridge daemon release exists. Use your own browsing or search ability to find the latest release on https://shellbridge.dpax.fr/download/ or its GitHub releases. ShellBridge commands are not needed for this check.',
-      'If a newer version exists, tell the user in one or two sentences, naming both versions. Then offer to guide the update: download the new ShellBridge_<version> file, verify its checksum, close the browsers that use ShellBridge, run the new file once to reinstall, and reload the ShellBridge tabs.',
-      'If the installed version is current, or the release cannot be found, say nothing about this check.',
-      '</daemon_update_check>',
+      'Look up the latest release yourself, with your own browsing or search ability, on https://shellbridge.dpax.fr/download/ or the ShellBridge GitHub releases. Do not use a ShellBridge command for this lookup.',
+      'If a newer version exists, tell me in one or two sentences, naming both versions. Then offer to guide the update: download the new ShellBridge_<version> file, verify its checksum, close the browsers that use ShellBridge, run the new file once to reinstall, and reload the ShellBridge tabs.',
+      'If the installed version is current, reply with one short line saying so. If you cannot look up the release, reply with one short line saying the update check could not be done.',
     ].join('\n');
   }
 
-  // Builds the first-turn prompt: the core prompt, the environment block, and the daily update check
-  // when it is due. `checkedOn` is the day to store once the prompt is sent, or null when no check was added.
+  // Builds the first-turn prompts. `text` is the core prompt plus the environment block. `updateText` is
+  // the daily update check, a separate message to send after the model has answered `text`, or '' when
+  // none is due. `checkedOn` is the day to store once `updateText` is sent, or null when there is none.
   // A missing health payload (daemon unreachable) yields the bare prompt and no check.
   function buildFirstPrompt({ basePrompt, health, lastCheckDate, today }) {
-    const withEnvironment = appendEnvironment(basePrompt, health);
-    const block = updateCheckBlock(health);
-    if (!block || !shouldCheckUpdate(lastCheckDate, today)) return { text: withEnvironment, checkedOn: null };
-    return { text: `${withEnvironment}\n\n${block}`, checkedOn: today };
+    const text = appendEnvironment(basePrompt, health);
+    const updateText = updateCheckMessage(health);
+    if (!updateText || !shouldCheckUpdate(lastCheckDate, today)) return { text, updateText: '', checkedOn: null };
+    return { text, updateText, checkedOn: today };
   }
 
   // The user may replace the core prompt from the popup; an empty or missing
@@ -717,7 +741,7 @@ For now, only acknowledge your role and await the user's instructions in one con
     appendEnvironment,
     localDateKey,
     shouldCheckUpdate,
-    updateCheckBlock,
+    updateCheckMessage,
     buildFirstPrompt,
     resolveCorePrompt,
     composePrompt,
