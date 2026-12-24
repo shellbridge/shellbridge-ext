@@ -699,7 +699,17 @@
       log.error('send', `Inserting a ${String(text || '').length}-char message threw inside the ${adapter.name} adapter`, error);
       throw error;
     }
-    if (!sent?.ok) log.error('send', `The ${adapter.name} composer did not take the message: ${sent?.error || 'no error given'}`, sent);
+    // The facts ride in the message text too: a line copied as text keeps them, where the trailing
+    // object would show up as [object Object].
+    if (!sent?.ok && !sent?.busy) {
+      let facts = '';
+      try {
+        facts = sent?.facts ? ` facts=${JSON.stringify(sent.facts)}` : '';
+      } catch {
+        facts = ' facts=[unserialisable]';
+      }
+      log.error('send', `The ${adapter.name} composer did not take the message: ${sent?.error || 'no error given'}${facts}`, sent);
+    }
     return sent;
   }
 
@@ -921,6 +931,15 @@
     // re-offers the call, and there is nothing left to settle here.
     const index = pendingDeliveries.indexOf(entry);
     if (index === -1) return;
+    // The adapter refuses to touch a composer that is generating. That is a
+    // wait, not a failed attempt: the attempt is handed back and the same
+    // message is tried again once the stream ends.
+    if (sent.busy) {
+      entry.attempts -= 1;
+      setStatus('Waiting for the reply to finish');
+      scheduleDeliveryRetry(DELIVERY_RECHECK_MS);
+      return;
+    }
     pendingDeliveries.splice(index, 1);
     settleDelivery(entry, sent.ok ? 'pending_delivery' : 'failed');
     setStatus(sent.ok ? 'Idle' : `Error: ${sent.error || 'Composer did not submit'}`);
@@ -1606,6 +1625,9 @@
     setStatus('Sending…');
     const built = await buildFirstPrompt(basePrompt);
     if (dead) return { ok: false, error: 'ShellBridge disconnected' };
+    // A prompt sent mid-stream would land on the stop control's composer; refuse
+    // rather than queue, since the user asked for this send now.
+    if (adapter.isStreaming()) return { ok: false, error: 'LLM is still generating' };
     const url = handoffUrl(built.text, built.updateText ? { text: built.updateText, day: built.checkedOn } : null);
     if (url) {
       window.location.href = url;

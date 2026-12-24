@@ -611,11 +611,10 @@ test('copilot selectors target the copilot.cloud.microsoft composer', () => {
   assert.ok(config.composerScopeSelector.includes('[data-chat-input-root]'));
 });
 
-// The declared send control is the send slot's button, which during streaming
-// holds the stop control. base.js must skip any candidate the stop selector
-// matches, or a click would interrupt the reply instead of sending; and it must
-// still click the real send control in the same slot.
-test('copilot skips the stop control in the send slot and clicks the send button', async () => {
+// The send slot's button holds the stop control while a reply generates. A stop
+// in the slot means the composer is busy, so the send is refused before anything
+// is touched: neither the stop nor the send control is clicked.
+test('copilot refuses to send while the send slot holds the stop control', async () => {
   const editor = new TextAreaElement();
   const clicked = [];
   const stop = {
@@ -674,8 +673,10 @@ test('copilot skips the stop control in the send slot and clicks the send button
   });
 
   const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
-  assert.equal(result.ok, true);
-  assert.deepEqual(clicked, ['send']);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'LLM is still generating');
+  assert.deepEqual(clicked, []);
+  assert.equal(editor.value, '');
 });
 
 // A fresh Copilot chat stays on /chat, so the path cannot separate two new
@@ -858,7 +859,7 @@ test('chatgpt scopes a root-path chat to a per-tab session', () => {
 // Minimal DOM shim: enough for insertAndSend to query, measure and click.
 // A button may supply its own click to model a real submit (which clears the
 // composer); otherwise the shared recorder is used.
-function fakeDom({ editor, buttons }) {
+function fakeDom({ editor, buttons, stopSelector }) {
   const clicked = [];
   const button = (el) => ({
     matches: () => false,
@@ -886,7 +887,7 @@ function fakeDom({ editor, buttons }) {
         // composer, not the buttons. Matched on /stop/i, not on one arm's
         // spelling, so the full stop selector — sprite arms included — is answered
         // with "nothing is streaming" instead of being handed a send button.
-        if (/stop/i.test(selector)) return [];
+        if (selector === stopSelector || /stop/i.test(selector)) return [];
         if (selector.includes('textarea') || selector.includes('ProseMirror')) return [editor];
         return buttons_;
       },
@@ -1258,11 +1259,14 @@ test('a composer stuck on two copies refuses to send', async () => {
       },
     },
   });
+  const stopSelector = loadConfig('copilot').stopButtonSelector;
   const document = {
     ...dom.sandbox.document,
     querySelectorAll: (selector) =>
-      selector.includes('[data-composer-send-slot]')
-        ? [send]
+      selector === stopSelector
+        ? []
+        : selector.includes('[data-composer-send-slot]')
+          ? [send]
         : selector.includes('data-lexical-editor')
           ? [editor]
           : [],
@@ -1697,6 +1701,57 @@ test('the octane control reads as stop only through its stop arm', () => {
   assert.equal(adapter.composerReady(), false);
 });
 
+// The pasted stop control is the primary-action button with a localized label and
+// an inline square (<path>, no <use>). The label and the square path identify it;
+// the idle send button carries neither.
+test('chatgpt recognises the localized Arrêter stop button', () => {
+  const { sendButtonSelector, stopButtonSelector } = loadConfig('chatgpt');
+  assert.ok(stopButtonSelector.includes('button[data-composer-primary-action][aria-label*="Arrêter" i]'));
+  assert.ok(stopButtonSelector.includes('button[data-composer-primary-action]:has(svg path[d^="M4.5 5.75C4.5"])'));
+  assert.ok(!sendButtonSelector.includes('data-composer-primary-action'));
+});
+
+// While generating, the composer is held by the stop control. insertAndSend must
+// not focus, clear or write the editor, and must not click or press Enter: it
+// reports a retryable busy result so the caller waits for the stream to end.
+test('a generating chatgpt page holds the composer: insertAndSend writes nothing and asks for a retry', async () => {
+  const editor = new TextAreaElement();
+  let focused = 0;
+  editor.focus = () => {
+    focused += 1;
+  };
+  let clicks = 0;
+  let submits = 0;
+  const control = octaneControl({
+    editor,
+    stopping: true,
+    type: 'button',
+    onClick: () => {
+      clicks += 1;
+    },
+    onSubmit: () => {
+      submits += 1;
+    },
+  });
+  const document = {
+    querySelector: () => editor,
+    querySelectorAll: (selector) =>
+      selector.includes('textarea') || selector.includes('ProseMirror') ? [editor] : [control],
+  };
+  const { adapter } = octaneSandbox(document);
+  assert.equal(adapter.isStreaming(), true);
+
+  const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'LLM is still generating');
+  assert.equal(result.retryable, true);
+  assert.equal(result.busy, true);
+  assert.equal(focused, 0);
+  assert.equal(editor.value, '');
+  assert.equal(clicks, 0);
+  assert.equal(submits, 0);
+});
+
 // A build whose only control is disabled but whose composer can still be
 // keyed: Enter is tried, is ignored, and the error must say so rather than
 // "did not submit", which would send the caller looking for a submit handler
@@ -1858,9 +1913,10 @@ test('a send is confirmed when the provider starts generating', async () => {
   assert.equal(result.ok, true);
 });
 
-// A stream that was already running when the control was clicked proves nothing
-// about this draft, so it must not be read as a successful send.
-test('a stop control that was already there does not confirm a send', async () => {
+// A stream that is already running holds the composer: the send is refused
+// before the draft is written, so it can neither be read as a successful send
+// nor leave a draft behind.
+test('a stop control that was already there refuses the send', async () => {
   const editor = new TextAreaElement();
   const stop = {
     id: 'stop',
@@ -1906,9 +1962,9 @@ test('a stop control that was already there does not confirm a send', async () =
 
   const result = await adapter.insertAndSend('<shell_result exit_code="0">ok</shell_result>');
   assert.equal(result.ok, false);
-  assert.equal(result.error, 'Composer did not submit');
-  // The caller may retry a draft that is provably still in the box.
+  assert.equal(result.error, 'LLM is still generating');
   assert.equal(result.retryable, true);
+  assert.equal(editor.value, '');
 });
 
 // Quill disables its send control while it ingests a large paste. Burning the
@@ -2128,7 +2184,7 @@ test('deepseek insertAndSend finds the live textarea and div-role send control',
       editor.value = '';
     },
   };
-  const fake = fakeDom({ editor, buttons: [disabled, send] });
+  const fake = fakeDom({ editor, buttons: [disabled, send], stopSelector: loadConfig('deepseek').stopButtonSelector });
 
   const { adapter } = loadAdapterInSandbox('deepseek', {
     document: fake.document,
@@ -2302,9 +2358,10 @@ test('deepseek never clicks a primary control outside the composer', async () =>
       Object.assign(this, init);
     }
   };
+  const stopSelector = loadConfig('deepseek').stopButtonSelector;
   const document = {
     querySelectorAll: (selector) => {
-      if (/stop/i.test(selector)) return [];
+      if (selector === stopSelector || /stop/i.test(selector)) return [];
       if (selector.includes('textarea')) return [editor];
       // Both the page CTA and the composer's control match the declaration.
       return [stray, inside];

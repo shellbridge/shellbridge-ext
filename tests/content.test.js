@@ -48,6 +48,32 @@ function bootOrphaned() {
   return { lines, sandbox };
 }
 
+// The composer belongs to the stop control while a reply generates, so a first
+// prompt (panel Send, popup SEND_PROMPT, handoff) is refused rather than sent.
+test('sendFirstPrompt is refused while the model is generating', () => {
+  const body = CONTENT_JS.slice(
+    CONTENT_JS.indexOf('async function sendFirstPrompt'),
+    CONTENT_JS.indexOf("insertButton.addEventListener('click'"),
+  );
+  assert.ok(body.includes("if (adapter.isStreaming()) return { ok: false, error: 'LLM is still generating' };"));
+  assert.ok(body.indexOf('adapter.isStreaming()') < body.indexOf('handoffUrl('), 'the refusal must precede any navigation');
+});
+
+// A delivery the adapter refuses because the reply is still generating is a wait:
+// the attempt is handed back and the same message is retried later, never failed.
+test('a busy delivery is waited out and its attempt handed back', () => {
+  const body = CONTENT_JS.slice(
+    CONTENT_JS.indexOf('async function deliveryRetryTick'),
+    CONTENT_JS.indexOf('async function deliveryRetryTick') + 4000,
+  );
+  const busy = body.indexOf('if (sent.busy)');
+  assert.ok(busy > 0, 'the retry tick must check the busy flag');
+  const branch = body.slice(busy, body.indexOf('}', busy));
+  assert.ok(branch.includes('entry.attempts -= 1'));
+  assert.ok(branch.includes('scheduleDeliveryRetry'));
+  assert.ok(body.indexOf('if (sent.busy)') < body.indexOf('pendingDeliveries.splice(index, 1)'), 'busy must be checked before the entry leaves the queue');
+});
+
 test('an orphaned page reports the lost context once and releases without a second failure', () => {
   const { lines, sandbox } = bootOrphaned();
   assert.ok(

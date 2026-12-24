@@ -78,6 +78,17 @@ window.ShellBridgeAdapter = window.ShellBridgeAdapterBase.create({
     // both states, so the stop state is reachable through it and through no
     // send arm — the type="submit" arms can never match a type="button".
     'button[data-composer-primary-action]:has(use[href*="stop" i])',
+    // The same primary-action control carries a localized label while it is
+    // acting as stop ("Arrêter" in French). The pasted stop button draws its
+    // square inline (<path>, no <use>), so the label and the square path are
+    // the stop-state signals there. Neither can match the idle send button,
+    // whose label is "Envoyer" and whose arrow path differs.
+    'button[data-composer-primary-action][aria-label*="Arrêter" i]',
+    'button[data-composer-primary-action][aria-label*="Stop" i]',
+    'button[data-composer-primary-action][aria-label*="Detener" i]',
+    'button[data-composer-primary-action][aria-label*="Parar" i]',
+    'button[data-composer-primary-action][aria-label*="Anhalten" i]',
+    'button[data-composer-primary-action]:has(svg path[d^="M4.5 5.75C4.5"])',
   ].join(', '),
   // The same build's submit handler ignores a synthetic click: it reads the
   // SubmitEvent's own `submitter` and expects `target` to be the form. The

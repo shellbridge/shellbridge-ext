@@ -242,6 +242,9 @@
   // synthetic event system and some submit handlers ignore it, so the full
   // pointer + mouse + click sequence is dispatched first and `.click()` is kept
   // as the fallback (it is what a real activation runs last).
+  // Never-interrupt invariant: clickElement, pressEnter and submitThroughForm
+  // may only run from insertAndSend, after the stop-state check and the
+  // generation gate. Do not add a new interaction path that bypasses them.
   function clickElement(button) {
     const rect = button.getBoundingClientRect?.() || { width: 0, height: 0, left: 0, top: 0 };
     const opts = {
@@ -270,6 +273,7 @@
   // send when the key event is trusted, so this is a best-effort fallback after
   // the button click: it is dispatched synchronously (not inside a timer) so a
   // real keydown handler sees it in the same task as the click.
+  // Never-interrupt invariant: see clickElement; only insertAndSend presses Enter.
   function pressEnter(editor) {
     if (!editor || typeof window.KeyboardEvent !== 'function') return;
     const init = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
@@ -620,6 +624,7 @@
   // did submit but could not confirm would be submitted twice by a later
   // requestSubmit, and the reverse, so a control is never sent through both.
   // Null means "not this channel", and the caller clicks instead.
+  // Never-interrupt invariant: see clickElement; only insertAndSend submits.
   function submitThroughForm(button, selector) {
     const matches = attempt(() => button.matches?.(selector), false);
     if (!matches) return null;
@@ -896,6 +901,19 @@
       // success. A failure that is retryable lets content.js confirm the send
       // from the transcript instead of silently dropping the result.
       async insertAndSend(text) {
+        // Checked before the composer is touched: while a reply is generating
+        // the composer's primary control is the stop button, so focusing,
+        // clearing or pasting here would write into a box that is busy and
+        // could reach that control. Nothing is written; the caller retries
+        // once the stream ends. The DOM-less harness throws here and counts
+        // as idle.
+        let busyBeforeWrite = false;
+        try {
+          busyBeforeWrite = this.isStreaming();
+        } catch {
+          busyBeforeWrite = false;
+        }
+        if (busyBeforeWrite) return { ok: false, error: 'LLM is still generating', retryable: true, busy: true };
         const draft = await this.insertDraft(text);
         if (draft !== true) {
           return { ok: false, error: typeof draft === 'string' ? draft : 'Editor not found' };
