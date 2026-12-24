@@ -22,6 +22,8 @@ const {
   llmSettled,
   goalClearQualifies,
   buildGoalCheck,
+  buildShellCallReminder,
+  SHELL_CALL_IDLE_MS,
   prunePrompted,
   panelButtonState,
 } = require('../adapters/protocol.js');
@@ -496,6 +498,14 @@ test('the default core prompt caps every reply at 2,000 tokens and batches large
   assert.match(CORE.DEFAULT_CORE_PROMPT, /Never shorten a file to fit the limit/);
 });
 
+test('the default core prompt ends a call reply at the last call and forbids writing results', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Stop after the calls \(hard rule, enforced\)\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /ends at the closing fence of its last call/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Write nothing after it/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Never write a `<shell_result>` block yourself/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /your generation is complete\./);
+});
+
 test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {
   const now = 1_000 * DAY;
   const list = [
@@ -669,6 +679,14 @@ test('buildGoalCheck names the goal and asks for a finish or a clear', () => {
   const text = buildGoalCheck('ship the parser');
   assert.match(text, /ship the parser/);
   assert.match(text, /action="clear"/);
+});
+
+test('buildShellCallReminder asks for under 2k tokens and a stop at the call', () => {
+  const text = buildShellCallReminder();
+  assert.match(text, /under 2k tokens/);
+  assert.match(text, /Stop generating as soon as the <shell_call> is issued/);
+  assert.match(text, /do not write a result yourself/);
+  assert.equal(SHELL_CALL_IDLE_MS, 10000);
 });
 
 // --- goal reminders ---------------------------------------------------------

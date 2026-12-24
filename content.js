@@ -170,6 +170,12 @@
   // Reminder backoff per conversation: { goalText, count }. In memory only, so a reload restarts the
   // 20 s cooldown — the safe direction.
   let reminderState = {};
+  // Response keys already looked at for a <shell_call>, per conversation. Its first look records what
+  // is already there, so a reload does not treat the transcript's history as new.
+  let inspectedBlocks = {};
+  // Conversations whose newest reply issued a <shell_call> while a goal was set, and the length
+  // reminder is not yet sent. Cleared when the reminder goes out, or when the goal ends.
+  let shellCallPending = {};
   // A Stop the daemon has not confirmed yet: the goal is read back rather than assumed cleared.
   let forcedClear = null;
   // Whether the daemon has a goal for the conversation at hand. Stop is enabled only while one is
@@ -769,6 +775,26 @@
     });
     responseSample = verdict.sample;
     return verdict.settled;
+  }
+
+  // Looks at the reply blocks added since the last look, once each. A block that issued a <shell_call>
+  // marks the conversation pending, but only while a goal is set: the reminder waits for idle in goalTick.
+  // Runs only on settled replies, so a block is never judged while its call is still being written.
+  function noteNewShellCallBlocks(conversationId) {
+    const responses = adapter.getModelResponses();
+    const keys = responses.map((el, index) => String(responseKeyOf(el, index)));
+    const seen = inspectedBlocks[conversationId];
+    if (!seen) {
+      inspectedBlocks[conversationId] = new Set(keys);
+      return;
+    }
+    responses.forEach((el, index) => {
+      if (seen.has(keys[index])) return;
+      seen.add(keys[index]);
+      if (goalActive && adapter.findShellCalls(el).some((call) => call.kind === 'exec')) {
+        shellCallPending[conversationId] = true;
+      }
+    });
   }
 
   // Every goal call in the transcript, in document order, each with the signature the executed set
@@ -1374,11 +1400,26 @@
       return;
     }
     if (!responseSettled()) return;
-    if (llmBusyNow()) return;
     const conversationId = adapter.getConversationId();
+    noteNewShellCallBlocks(conversationId);
+    if (llmBusyNow()) return;
     if (pendingCalls(conversationId).pending.length) {
       // A call is about to run: the batch loop owns the session, not a reminder.
       scheduleScan(0);
+      return;
+    }
+    // A reply that issued a <shell_call> while a goal is set gets the length reminder once the session
+    // has been idle for SHELL_CALL_IDLE_MS. It guards against a model that keeps generating past its call
+    // (a loop, or a reply the Stop button then cannot end). Cleared before the await so it is sent once.
+    if (shellCallPending[conversationId] && goalActive && Date.now() - lastActivityAt >= protocol.SHELL_CALL_IDLE_MS) {
+      shellCallPending[conversationId] = false;
+      try {
+        const sent = await sendToChat(protocol.buildShellCallReminder());
+        if (sent?.ok) touchActivity();
+        else setStatus(`Error: ${sent?.error}`);
+      } catch (error) {
+        log.error('goal', 'The shell-call length reminder threw; the reply that issued the call gets no reminder', error);
+      }
       return;
     }
 
@@ -1415,6 +1456,7 @@
         // The conversation keeps its core prompt, so the button stays Stop, and the backoff entry
         // goes with the goal.
         delete reminderState[conversationId];
+        delete shellCallPending[conversationId];
         goalOrigin = null;
         return;
       }

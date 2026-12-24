@@ -179,6 +179,14 @@ the model is genuinely idle, and `protocol` owns the whole decision:
   recorded entries guarantee no duplicate answer, while `GOAL_GET` still decides whether a goal is
   set.
 
+**The shell-call length reminder** guards against a model that keeps generating past its
+`<shell_call>`, which loops, and leaves the chat's Stop control with nothing to end. While a goal is
+set, `goalTick` looks at each settled reply once, as it appears (`noteNewShellCallBlocks`). A reply
+that issues a `<shell_call>` marks its conversation pending. When the session has then been idle for
+`SHELL_CALL_IDLE_MS` (10 s), `buildShellCallReminder` is sent once: keep the response under 2k tokens
+and stop at the call, because ShellBridge writes the `<shell_result>`. The pending flag is cleared
+before the send, so a reply is reminded once, and a goal that ends drops its pending flag.
+
 **Stop** (`forceStop`) clears the goal from the panel and halts shell work without touching the
 chat's own stop control: the approval promise resolves `deny`, `pendingDeliveries` is emptied (the
 entries stay recorded, so nothing is re-sent), the unsent exec calls of the window are recorded

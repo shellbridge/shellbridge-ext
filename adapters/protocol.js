@@ -95,6 +95,8 @@ Example. The user writes: "check my d:\\project and tell me how it is organized"
 
 The wrong reply is any text saying that no result has been received, that ShellBridge cannot be verified, or asking the user to confirm the extension: you have not tried yet. Once the results arrive, read them, continue with more calls if needed, then clear the goal and give the final report.
 
+**Stop after the calls (hard rule, enforced).** A reply that issues ShellBridge calls ends at the closing fence of its last call. Write nothing after it: no commentary, no predicted or invented \`<shell_result>\`, no next step, no final report. Never write a \`<shell_result>\` block yourself, not even as an example. ShellBridge executes the calls and returns the real results in the next message; the reply that reports on them comes only after that message arrives. Once you have issued your calls, your generation is complete.
+
 Follow these rules:
 
 1. Emit only the fenced XML blocks when requesting command execution. Do not include explanations, commentary, or additional text in the same response.
@@ -480,6 +482,20 @@ Reply to this prompt with one concise line saying ShellBridge is ready, with no 
     ].join('\n');
   }
 
+  // Idle time after which a reply that issued a <shell_call> is answered with the length reminder while
+  // a goal is set. Shorter than the goal check's cooldown: it is about the reply that just ended.
+  const SHELL_CALL_IDLE_MS = 10000;
+
+  // Sent once per reply that issued a <shell_call>. The model must stop at the call: ShellBridge writes
+  // the <shell_result>, and a result the model writes itself is a fabricated one.
+  function buildShellCallReminder() {
+    return [
+      'ShellBridge reminder: your last reply issued a <shell_call>.',
+      'Keep your response under 2k tokens.',
+      'Stop generating as soon as the <shell_call> is issued, with its closing </shell_call> tag. ShellBridge runs it and returns the <shell_result>; do not write a result yourself.',
+    ].join('\n');
+  }
+
   // Send Core Prompt until the conversation has its core prompt, then Stop. Stop
   // stays visible for the whole conversation and is enabled only while a goal is
   // set, since clearing that goal is the only thing it can do. A Stop the daemon
@@ -742,6 +758,8 @@ Reply to this prompt with one concise line saying ShellBridge is ready, with no 
     goalCheckDue,
     retryDelivery,
     buildGoalCheck,
+    SHELL_CALL_IDLE_MS,
+    buildShellCallReminder,
     formatElapsed,
     truncateCommand,
     signatureOf,
