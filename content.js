@@ -1495,20 +1495,25 @@
   // without using up the day.
   function scheduleUpdateCheck(text, day, baseline) {
     if (!text) return;
-    const conversationId = adapter.getConversationId();
+    let conversationId = adapter.getConversationId();
     const deadline = Date.now() + UPDATE_CHECK_MAX_WAIT_MS;
     const tick = async () => {
       if (dead || !state.enabled) return;
       const currentId = adapter.getConversationId();
+      const answered = adapter.getModelResponses().length > baseline;
       if (conversationId && currentId !== conversationId) {
-        log.error('prompt', 'The update check was dropped: the conversation changed before the model answered the core prompt');
-        return;
+        // A fresh chat (session-scoped id) moves to its own URL when the first reply arrives in the same tab.
+        // That is the same conversation, so follow it; any other move is a real switch and the check is dropped.
+        if (!(conversationId.includes('#session=') && answered)) {
+          log.error('prompt', 'The update check was dropped: the conversation changed before the model answered the core prompt');
+          return;
+        }
+        conversationId = currentId;
       }
       if (Date.now() > deadline) {
         log.error('prompt', 'The update check was dropped: the model did not finish answering the core prompt in time');
         return;
       }
-      const answered = adapter.getModelResponses().length > baseline;
       if (!answered || llmBusyNow() || !responseSettled() || inFlight) {
         setTimeout(tick, UPDATE_CHECK_POLL_MS);
         return;
