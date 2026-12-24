@@ -489,6 +489,13 @@ test('the default core prompt tells the model to use ShellBridge instead of refu
   assert.doesNotMatch(CORE.DEFAULT_CORE_PROMPT, /It is not a native shell tool\./);
 });
 
+test('the default core prompt caps every reply at 2,000 tokens and batches larger files', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Response size limit \(hard rule, never negotiable\)\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /under 2,000 tokens/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /write it in batches/);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Never shorten a file to fit the limit/);
+});
+
 test('pruneWhitelist keeps an entry unused for 14 days and drops one unused for 16', () => {
   const now = 1_000 * DAY;
   const list = [
