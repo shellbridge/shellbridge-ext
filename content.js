@@ -486,6 +486,8 @@
   // thousand-character prompt scrolling into view cannot be missed between two checks — and only an
   // unprompted conversation pays it.
   const PROMPT_PROBE_MS = 2000;
+  // A just-sent prompt may not be rendered in the transcript yet; a fresh chat's map entry is dropped only after this.
+  const FRESH_PROMPT_GRACE_MS = 30000;
   const lastPromptProbe = {};
 
   // The transcript is the authority on whether this conversation has its core prompt; the URL map is
@@ -493,8 +495,12 @@
   // the map never saw (/uc/<uuid>), a route that moved more than once, and a fresh tab opened on an
   // existing conversation. It is not a new run, so nothing is reset the way markPromptSent resets it.
   function confirmPromptedFromTranscript() {
-    if (dead || promptSentHere()) return;
+    if (dead) return;
     const conversationId = adapter.getConversationId();
+    const mapped = promptSentHere();
+    // A real conversation's map entry is trusted; a fresh chat's id is shared by every anonymous chat in this tab.
+    const fresh = conversationId.includes('#session=');
+    if (mapped && !fresh) return;
     const now = Date.now();
     if (now - (lastPromptProbe[conversationId] ?? 0) < PROMPT_PROBE_MS) return;
     lastPromptProbe[conversationId] = now;
@@ -505,10 +511,21 @@
       log.error('content', 'Reading the transcript for the core prompt threw; the persisted map decides', error);
       hasPrompt = null;
     }
-    if (hasPrompt !== true) return;
-    prompted[conversationId] = { at: now };
-    prompted = protocol.prunePrompted(prompted, now);
-    persistPrompted();
+    if (hasPrompt === true) {
+      if (mapped) return;
+      prompted[conversationId] = { at: now };
+      prompted = protocol.prunePrompted(prompted, now);
+      persistPrompted();
+      renderPanelButton();
+      return;
+    }
+    // The transcript shows no core prompt on this fresh chat after the grace period, so the entry was left
+    // by another anonymous chat in this tab: it is not this chat's prompt.
+    if (mapped && hasPrompt === false && now - prompted[conversationId].at > FRESH_PROMPT_GRACE_MS) {
+      delete prompted[conversationId];
+      persistPrompted();
+      renderPanelButton();
+    }
   }
 
   // Runs on every scan and goal tick: follow a fresh chat's move, then let the transcript correct the map.
