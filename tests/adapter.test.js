@@ -2481,10 +2481,12 @@ test('batched calls keep document order across blocks', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(calls.map((c) => c.id))), ['1', '2', '3']);
 });
 
-test('a code block with a call quoted in prose runs nothing', () => {
+test('a code block with a call in prose runs that call', () => {
   const { adapter } = loadForDocument('copilot', documentFor({}));
   const prose = callNode('Run <shell_call id="1">pwd</shell_call> to see where you are.');
-  assert.equal(adapter.findShellCalls(copilotResponse(prose)).length, 0);
+  const calls = adapter.findShellCalls(copilotResponse(prose));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'pwd');
 });
 
 test('a batch quoted twice by a hidden copy and its visible block is four calls, not two', () => {

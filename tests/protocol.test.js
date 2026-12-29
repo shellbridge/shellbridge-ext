@@ -73,10 +73,11 @@ test('blockCalls accepts a block with its language label in front', () => {
   assert.deepEqual(blockCalls('bash\n<shell_call id="1">pwd</shell_call>\n<shell_call id="2">ls</shell_call>').length, 2);
 });
 
-test('blockCalls rejects prose that quotes a call', () => {
-  assert.deepEqual(blockCalls('Run this to see: <shell_call id="1">pwd</shell_call>'), []);
-  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!'), []);
-  assert.deepEqual(blockCalls('Here is xml <shell_call id="1">pwd</shell_call>'), []);
+test('blockCalls runs a call whatever prose or backticks surround it', () => {
+  assert.deepEqual(blockCalls('Run this to see: <shell_call id="1">pwd</shell_call>').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls('Here is xml <shell_call id="1">pwd</shell_call>').map((call) => call.cmd), ['pwd']);
+  assert.deepEqual(blockCalls('`<shell_call id="1">pwd</shell_call>`').map((call) => call.cmd), ['pwd']);
 });
 
 test('blockCalls accepts a label and whitespace around the calls', () => {
@@ -120,11 +121,19 @@ test('blockCalls accepts a bare closing fence and a fence followed by prose on i
   assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\n```\nDone.').map((call) => call.cmd), ['pwd']);
 });
 
-test('blockCalls still rejects fence-less prose after a call and prose between calls', () => {
-  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!'), []);
-  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!\n```'), []);
-  assert.deepEqual(blockCalls('<shell_call id="1">pwd</shell_call> and then <shell_call id="2">ls</shell_call>'), []);
-  assert.deepEqual(blockCalls('Intro text\n<shell_call id="1">pwd</shell_call>\n```'), []);
+test('blockCalls runs every call in a block with prose between them', () => {
+  assert.deepEqual(
+    blockCalls('<shell_call id="1">pwd</shell_call>\nThanks!\n```').map((call) => call.cmd),
+    ['pwd'],
+  );
+  assert.deepEqual(
+    blockCalls('<shell_call id="1">pwd</shell_call> and then <shell_call id="2">ls</shell_call>').map((call) => call.id),
+    ['1', '2'],
+  );
+  assert.deepEqual(
+    blockCalls('Intro text\n<shell_call id="1">pwd</shell_call>\n```').map((call) => call.cmd),
+    ['pwd'],
+  );
 });
 
 test('formatShellResults keeps call order and separates results by a blank line', () => {
