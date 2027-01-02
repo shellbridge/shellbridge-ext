@@ -485,6 +485,12 @@ test('the default core prompt shows a complete first reply whose calls actually 
   assert.ok(calls.every((call) => !CORE.isPlaceholder(call)), 'the example calls must be runnable, not placeholders');
 });
 
+test('the default core prompt asks the model to record a ShellBridge skill or memory entry for host access', () => {
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /Skill or memory hint\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /no entry yet says how to reach the user's host, create one\./);
+  assert.match(CORE.DEFAULT_CORE_PROMPT, /reading or writing files on the user's host and running commands there go through ShellBridge/);
+});
+
 test('the default core prompt forbids claiming ShellBridge status without proof', () => {
   assert.match(CORE.DEFAULT_CORE_PROMPT, /Never claim ShellBridge status without proof\./);
   assert.match(CORE.DEFAULT_CORE_PROMPT, /A missing result proves nothing\./);
