@@ -747,10 +747,11 @@
   // Whether the model is genuinely busy with something a reminder would derail: a stream, a result
   // still on its way to the chat, a draft in the composer (the user typing, or a stalled result), or
   // a composer a stream is holding. Every provider that cannot tell must not be read as busy.
-  function llmBusyNow() {
+  // `ignoreDraft` lets a caller that owns the draft (its own leftover text) wait on everything else.
+  function llmBusyNow({ ignoreDraft = false } = {}) {
     if (adapter.isStreaming()) return true;
     if (deliveryBusy || pendingDeliveries.length) return true;
-    if (draftText().trim()) return true;
+    if (!ignoreDraft && draftText().trim()) return true;
     if (composerReady() === false) return true;
     return false;
   }
@@ -1591,6 +1592,10 @@
     let conversationId = adapter.getConversationId();
     const startedFresh = adapter.isFreshChat?.() === true;
     const deadline = Date.now() + UPDATE_CHECK_MAX_WAIT_MS;
+    // A send the composer swallowed (retryable, not ok) leaves its own text in the box. That draft is ours:
+    // the next attempt re-inserts over it, so it must not block the check. A draft the user typed still does.
+    let leftover = false;
+    const busy = () => llmBusyNow({ ignoreDraft: leftover && draftText().trim() === text.trim() });
     const tick = async () => {
       if (dead || !state.enabled) return;
       const currentId = adapter.getConversationId();
@@ -1608,16 +1613,18 @@
         log.error('prompt', 'The update check was dropped: the model did not finish answering the core prompt in time');
         return;
       }
-      if (!answered || llmBusyNow() || !responseSettled() || inFlight) {
+      if (!answered || busy() || !responseSettled() || inFlight) {
         setTimeout(tick, UPDATE_CHECK_POLL_MS);
         return;
       }
+      leftover = false;
       try {
         const sent = await sendToChat(text);
         if (dead) return;
         if (sent.ok) {
           rememberUpdateCheck(day);
         } else if (sent.retryable) {
+          leftover = true;
           setTimeout(tick, UPDATE_CHECK_POLL_MS);
         } else {
           log.error('prompt', `The update check did not send: ${sent.error}`, sent);

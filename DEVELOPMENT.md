@@ -162,7 +162,9 @@ the model is genuinely idle, and `protocol` owns the whole decision:
   not equality: ChatGPT keeps churning spinners and timers into the bubble. `llmBusyNow()` adds the
   second line of defence — `adapter.draftText()` (a draft means the user is typing or a result is
   stalled), `adapter.composerReady() === false` (a stream holds the composer), and the delivery
-  queue. Everything is re-checked after the `GOAL_GET` await.
+  queue. Everything is re-checked after the `GOAL_GET` await. The update check passes
+  `llmBusyNow({ ignoreDraft: true })` only while the draft is its own leftover text from a swallowed
+  send; a draft the user typed still blocks it.
 - **`goalClearQualifies`** honours a `<shell_goal action="clear">` that sits anywhere in the
   transcript, before any reminder is sent. Its input is one whole-transcript scan in document order,
   so ordering is by position, not by stored signature — which is what survives Claude's
